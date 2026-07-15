@@ -1,6 +1,6 @@
 # Agent Output Panel Reorder
 
-> Status: approved, pending implementation
+> Status: implemented and verified
 > Date: 2026-07-15
 > Scope: Team Mode Web workspace layout and column resizing only
 
@@ -111,3 +111,19 @@ Run the focused Web smoke suite, `git diff --check`, and full project CI before
 delivery. Live verification should also confirm the three-pane order and both
 splitter directions at the fixed Team Mode service URL on port 8786 without
 starting another coordinator.
+
+## Implementation Result
+
+- The workspace DOM and desktop Grid now render member controls, the existing
+  single-Agent output pane, and the flexible main chat in the same order.
+- The detail splitter now treats its position as the middle pane's right edge:
+  pointer movement and ArrowRight increase its width; ArrowLeft decreases it.
+- Existing `left` and `right` local-storage widths remain compatible. The smoke
+  harness now covers pointer resizing and persisted-width restoration.
+- Team Mode Web smoke tests pass 48/48. Full project CI passes Golden Rules,
+  formatting, Clippy, default tests, and `team-mode-web` feature tests.
+- Live bundle `ff798f804ea82a2d` was verified at `127.0.0.1:8786`. Browser DOM,
+  computed Grid columns, and element bounds all confirm the requested order.
+- The fixed-port coordinator remained a singleton. Both durable Codex Workers
+  were stopped cleanly for the binary switch and resumed with their original
+  backend session IDs; doctor reports no pending lifecycle repair.
