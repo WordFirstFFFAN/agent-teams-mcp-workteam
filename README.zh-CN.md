@@ -20,7 +20,12 @@
 
 ## 本分支修改项
 
-分支：`feature/workteam-durable-codex-leader`。相对上游 `main`，本分支完成了以下改造：
+> **二次开发声明**：本仓库基于
+> [`jessepwj/agent-teams-mcp`](https://github.com/jessepwj/agent-teams-mcp)
+> 的 MIT 开源代码修改，改造基线为上游 `main` 的 `383604c`。本仓库不是上游官方分支；
+> 原项目及作者信息见[致谢](#致谢)和 [LICENSE](LICENSE)。
+
+开发分支：`feature/workteam-durable-codex-leader`。相对上游 `main`，本分支完成了以下改造：
 
 - **Leader 角色客户端中立**：Leader 不再绑定 Claude Code；Claude Code 与 Codex 均可担任 Leader，支持自动识别和显式配置覆盖。
 - **Codex 中文与 UTF-8 防护**：为受管 Codex Worker 和 Windows 命令 Hook 统一 UTF-8 环境及执行边界，降低中文路径、文件和终端输出乱码。
