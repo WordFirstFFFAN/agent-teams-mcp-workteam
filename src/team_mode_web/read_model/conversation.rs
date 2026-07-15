@@ -27,10 +27,11 @@ pub fn read_member_conversation(
     // means the file is missing (hook never fired) or this team's CC has
     // no recorded session — we fall back to the historical mtime path.
     let mapped_lead_session_id = team
-        .owner_cc_pid
+        .leader_pid
         .and_then(|pid| lookup_lead_session_id(state.base_dir(), pid));
 
     let execution = member.execution.as_ref();
+    let is_lead = matches!(member.profile.kind, MemberKind::Lead);
     // BUG-11 (web side): when neither the member's execution profile nor
     // the team carries an explicit cwd, fall back to the project_root
     // (= state.base_dir().parent()) rather than the daemon's process cwd.
@@ -56,7 +57,16 @@ pub fn read_member_conversation(
         });
     let provider = execution
         .and_then(|profile| profile.adapter.clone())
-        .unwrap_or_else(|| "claude-code".into());
+        .unwrap_or_else(|| {
+            if is_lead {
+                match team.leader_client {
+                    crate::team_mode::domain::LeaderClient::Codex => "codex".into(),
+                    _ => "claude-code".into(),
+                }
+            } else {
+                "claude-code".into()
+            }
+        });
 
     let Some(cwd) = cwd else {
         return Ok(empty_conversation(
@@ -68,8 +78,15 @@ pub fn read_member_conversation(
         ));
     };
 
-    let requested_session_id = execution.and_then(|profile| profile.session_id.clone());
-    let is_lead = matches!(member.profile.kind, MemberKind::Lead);
+    let requested_session_id = execution
+        .and_then(|profile| profile.session_id.clone())
+        .or_else(|| {
+            if is_lead {
+                team.leader_session_id.clone()
+            } else {
+                None
+            }
+        });
 
     // Provider routing.
     //

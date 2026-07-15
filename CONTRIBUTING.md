@@ -1,6 +1,8 @@
 # Contributing to agent-teams-mcp
 
-Thanks for your interest! This project is a Rust MCP server that turns Claude Code into a coordinator for AI worker teams. Contributions are welcome — bug reports, fixes, new backends, docs improvements, the lot.
+Thanks for your interest. The current project is a Rust Team Mode service where
+Claude Code or Codex can lead durable AI-worker teams. One signed localhost
+coordinator serves MCP, Web, hooks, and SSE on a fixed port (8786 by default).
 
 ## Quick start
 
@@ -8,82 +10,131 @@ Thanks for your interest! This project is a Rust MCP server that turns Claude Co
 git clone https://github.com/jessepwj/agent-teams-mcp
 cd agent-teams-mcp
 
-# Bootstrap (cross-platform)
-bash scripts/setup.sh                 # POSIX / Git-Bash
-# or:  powershell -ExecutionPolicy Bypass -File scripts\setup.ps1   # Windows
+# Bootstrap dependencies/config for a checkout.
+bash scripts/setup.sh
+# Windows: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 
-# Then iterate:
-cargo check --lib                     # fast compile check
-cargo test --lib                      # 300 unit tests, <2s
-cargo build --release --bin team_mode_mcp --bin team_mode_daemon
+cargo build --offline --release --bin team_mode_service
+cargo install --path . --force --offline --bin team_mode_service
+team_mode_service install-global
 ```
 
-After you change Rust code, rebuilding is enough — `/mcp reconnect` in Claude Code spawns a fresh `team_mode_mcp` from the cached path. **But after you change `.mcp.json` or `.claude/settings.json`, you must fully restart Claude Code** (close all CC windows + relaunch) — hooks are loaded only at CC startup.
+Fully restart the Claude Code or Codex client after MCP/hook configuration
+changes. Rebuilding the coordinator does not reload an already-running client.
+For local operation:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\team-mode-service.ps1 start -Port 8786
+team_mode_service --project-root . --port 8786 doctor
+```
+
+Do not start `team_mode_mcp`, `team_mode_daemon`, or a standalone Web listener
+for normal development. They are compatibility/migration paths. Do not choose a
+fallback port when 8786 is occupied; diagnose the owner first.
+
+## Current architecture
+
+- `teamId` is the only durable team routing key.
+- `leaderClient + leaderSessionId + leaderBindingGeneration` is durable Leader
+  ownership; PID is a live lease only.
+- Claude Code and Codex have equal Leader authority.
+- Service restart changes live Workers to `dormant`; reuse must resume the exact
+  saved Claude/Codex backend session.
+- Unexpected Worker exit produces one durable event per `runId` and never
+  auto-restarts the Worker.
+- `team_mode_service relay` processes are thin stdio adapters. Multiple relays
+  are expected; only one coordinator may own the runtime lock/listener.
+
+Read the current facts before changing behavior:
+
+1. `.plans/agent-teams-v2/docs/architecture.md`
+2. `.plans/agent-teams-v2/docs/api-contracts.md`
+3. `.plans/agent-teams-v2/docs/invariants.md`
+4. `.plans/agent-teams-v2/decisions.md` (ADR-031 through ADR-033)
+
+Historical design docs explain prior failure modes but do not override these
+files or the byte-identical root `AGENTS.md` / `CLAUDE.md` instructions.
 
 ## Project layout
 
-```
+```text
 src/
-├── bin/                      ← entrypoints (team_mode_mcp, team_mode_daemon, team_mode_web)
-├── backend/                  ← per-CLI integrations (claude_code, codex, gemini_cli)
+├── backend/                         backend adapters and exact resume
+├── bin/
+│   ├── team_mode_service.rs         coordinator CLI/entry point
+│   ├── team_mode_service/           install/config/doctor modules
+│   └── team_mode_service_shell/     relay and hook runtime
 ├── team_mode/
-│   ├── domain/               ← team / member / message / room types
-│   ├── service/              ← TeamService, MemberService, MessageService, ...
-│   ├── storage/              ← persistence (.agent-teams/<team>/*.json)
-│   ├── runtime/              ← agent_loop, runtime_orchestrator
-│   └── mcp/tools.rs          ← the 8-tool MCP surface
-├── team_mode_daemon/         ← detached daemon (IPC server, lifecycle)
-├── team_mode_web/            ← read-only web UI (served from daemon)
-└── util/                     ← session_discovery, codex_session_discovery, ...
+│   ├── domain/                      team/member/message types
+│   ├── service/                     domain services
+│   ├── storage/                     durable team data
+│   ├── team_registry.rs             global teamId registry
+│   ├── runtime_workers.rs           Worker lifecycle/crash sidecar
+│   └── mcp/                         nine-tool MCP surface + HTTP transport
+├── team_mode_web/                   registry-backed Web read model/routes
+└── team_mode_daemon/                legacy compatibility only
 scripts/
-├── hooks/lead-pending-wake.js  ← Stop hook that pushes worker replies into CC
-├── setup.sh / setup.ps1        ← post-clone bootstrap
-docs/                            ← user-facing guides
-.plans/refactor-data-layout/spec.md   ← design spec for current storage layout
+├── hooks/                           legacy/project-local hook wrappers
+└── team-mode-service.ps1            safe fixed-port service control
+web/team-mode/                       browser assets and smoke tests
 ```
 
-For the architecture overview see [`README.md`](README.md) and [`.plans/agent-teams-v2/docs/05-design-history/legacy/team-mode-mcp-final.md`](.plans/agent-teams-v2/docs/05-design-history/legacy/team-mode-mcp-final.md).
+## Where to make changes
 
-## Where to add things
+| Change | Primary locations | Required documentation |
+|---|---|---|
+| Leader identity/adoption | `domain/team.rs`, `service/team_service.rs`, MCP lifecycle tools | architecture, API contracts, invariants, both root Agent files |
+| Worker resume/crash behavior | backend adapters, `runtime_workers.rs`, `agent_loop.rs` | architecture, API contracts, invariants |
+| Relay/hooks/global install | `bin/team_mode_service*`, config/hook modules | README, contributing guide, setup skill |
+| Team routing/registry | `team_registry.rs`, HTTP transport, storage | architecture, API contracts, invariants |
+| Web UI/read model | `team_mode_web/`, `web/team-mode/` | API contracts when routes/DTOs change |
+| MCP tool schema | `team_mode/mcp/tools*` | README tool table and API contracts |
 
-| Want to | Look at |
-|---|---|
-| Add a new backend (e.g. `cursor`) | `src/backend/<name>.rs` — implement the `Backend` trait; register in `src/backend/mod.rs`. AgentLoop drives all backends uniformly. |
-| Change MCP tool schema / behaviour | `src/team_mode/mcp/tools.rs` (8 handlers). Keep operational guidance in **runtime hint fields** on responses, not in static descriptions — see [`.plans/agent-teams-v2/docs/03-operations/usage-tips.md`](.plans/agent-teams-v2/docs/03-operations/usage-tips.md) §3. |
-| Change message routing rules | `src/team_mode/service/message_service.rs` — keep unit tests in sync. |
-| Change storage layout | `src/team_mode/storage/*` + bump version field + handle migrations. Existing format is documented in [`.plans/refactor-data-layout/spec.md`](.plans/refactor-data-layout/spec.md). |
-| Touch the Stop hook | `scripts/hooks/lead-pending-wake.js`. **Read [`.plans/agent-teams-v2/docs/05-design-history/hook-push-design.md`](.plans/agent-teams-v2/docs/05-design-history/hook-push-design.md) first** — there are non-obvious invariants (loop prevention, ESC handling, ancestor routing). |
-| Touch web UI | `src/team_mode_web/` (Rust handlers) + `web/team-mode/` (JS / HTML / CSS). Smoke test: `cd web/team-mode && node app.smoke.test.mjs`. |
+Unknown custom MCP wrappers, ambiguous duplicate team IDs, and unverified port
+owners must fail closed. Never add a convenience path that silently overwrites,
+kills, adopts, or creates a fresh-memory replacement.
 
 ## Testing
 
-- `cargo test --lib` — 300 unit tests, all under 2 seconds.
-- For end-to-end push verification:
-  1. Run `bash scripts/setup.sh`
-  2. Launch CC from the repo root
-  3. `team_create({"name":"smoke"})` → `worker_add({"team":"smoke","name":"alice","adapter":"claude-code"})` → `send_message({"team":"smoke","text":"@alice say hi"})`
-  4. End your turn — alice's reply should appear as a `<system-reminder>` within ~5 seconds
-  5. `team_delete({"name":"smoke"})`
-- Python E2E driver: `python mcp_e2e.py` (drives the MCP over stdio, validates the full chain).
+```bash
+python scripts/run_ci.py
+node web/team-mode/app.smoke.test.mjs
+git diff --check
+```
 
-## Coding conventions
+The CI runner covers Golden Rules, `cargo fmt --check`, Clippy with warnings as
+errors, both workspace test modes, integration tests, and doctests. For a live
+smoke test, create or reconnect to a globally unique team ID, start a Worker,
+send an `@mention`, and verify the reply in `/teams/<teamId>` and the durable
+Leader queue.
 
-- **Errors are explicit.** Use the `Error` enum + `?` operator. Avoid `.unwrap()` outside tests.
-- **No mutation** of data structures — use spread / clone patterns.
-- **Small files** (~200-400 lines), small functions (<50 lines).
-- **No Unicode glyphs** in code output (logs / hints / printlns) — use ASCII tags like `[OK]` / `[FAIL]` for cross-platform safety (Windows code pages).
-- **Operational guidance** belongs in tool **response** `hint` fields (just-in-time), not in static tool descriptions. The latter waste tokens and miss the moment when guidance matters.
-- **No hardcoded config defaults** that silently override the user's global config (`~/.codex/config.toml`, etc.). Make fields `Option<T>` and let the downstream CLI fall through to its own config.
+When testing crash behavior, kill a known Worker process only, confirm exactly
+one `Worker unexpected exit` notification and no automatic restart, then recover
+explicitly with `worker_add(on_existing="reuse")` and verify the session ID is
+unchanged.
+
+## Coding and documentation rules
+
+- Use explicit errors; avoid production `.unwrap()`.
+- Preserve atomic writes and lock ordering for runtime/registry/team state.
+- Treat Windows project text as UTF-8. Re-read apparent mojibake with explicit
+  UTF-8 before rewriting a file.
+- Keep bearer-token values out of config, logs, docs, and test output.
+- Keep `AGENTS.md` and `CLAUDE.md` byte-identical.
+- Architecture/API/lifecycle/Agent behavior changes update the current docs and
+  Agent prompts in the same change.
+- Preserve unrelated user changes in a dirty worktree.
 
 ## Before opening a PR
 
-1. `cargo test --lib` passes
-2. `cargo clippy -- -D warnings` clean (or note the exception)
-3. `cargo fmt --check` clean
-4. Run `bash scripts/setup.sh` to confirm a fresh-clone user would succeed
-5. If you changed user-visible behaviour, update [`.plans/agent-teams-v2/docs/03-operations/usage-tips.md`](.plans/agent-teams-v2/docs/03-operations/usage-tips.md) and the README
-6. If you fixed a bug worth remembering, add a one-line note to the bug journal in [`.plans/agent-teams-v2/docs/05-design-history/design-decisions.md`](.plans/agent-teams-v2/docs/05-design-history/design-decisions.md)
+1. Run the full CI and Web smoke test above.
+2. Run `team_mode_service --project-root . doctor` against a live smoke setup.
+3. Check `git diff --check` and root Agent-file byte equality.
+4. Update README plus the relevant current docs.
+5. If behavior changes Agent decisions, update `.claude/skills/agent-teams-mcp-setup/`
+   and its references.
+6. Record durable architecture decisions in `.plans/agent-teams-v2/decisions.md`.
 
 ## License
 
-By contributing, you agree your contribution is licensed under MIT (same as the project).
+Contributions are licensed under the project's MIT license.

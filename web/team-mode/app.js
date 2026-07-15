@@ -333,8 +333,7 @@ function bindColumnResizer(splitterId, side) {
       return;
     }
     const delta = event.clientX - dragState.startX;
-    const nextWidth =
-      side === "left" ? dragState.startWidth + delta : dragState.startWidth - delta;
+    const nextWidth = dragState.startWidth + delta;
     state.columnWidths[side] = clamp(
       Math.round(nextWidth),
       COLUMN_LIMITS[side].min,
@@ -377,7 +376,7 @@ function bindColumnResizer(splitterId, side) {
     }
     event.preventDefault?.();
     const direction = event.key === "ArrowRight" ? 1 : -1;
-    const delta = side === "left" ? direction * 16 : direction * -16;
+    const delta = direction * 16;
     state.columnWidths[side] = clamp(
       resolvedPaneWidth(side) + delta,
       COLUMN_LIMITS[side].min,
@@ -518,12 +517,7 @@ function bindEvents() {
   const composerSelect = document.getElementById("composerMention");
   if (composerSelect) {
     composerSelect.addEventListener("change", (event) => {
-      state.composerMentions = Array.from(event.target.selectedOptions || [])
-        .map((option) => option.value)
-        .filter(Boolean);
-      if (!state.composerMentions.length && event.target.value) {
-        state.composerMentions = [event.target.value];
-      }
+      updateComposerRecipientsFromSelect(event.target);
     });
   }
 }

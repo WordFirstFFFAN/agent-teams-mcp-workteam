@@ -132,6 +132,13 @@ impl AgentBackend for GeminiCliBackend {
 
     async fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn AgentSession>> {
         let agent_name = config.name.clone();
+        if config.env.contains_key("TEAM_MODE_RESUME_SESSION_ID") {
+            return Err(Error::SpawnFailed {
+                name: agent_name,
+                reason: "Gemini CLI exact session resume is not supported; refusing fresh-memory replacement"
+                    .into(),
+            });
+        }
         // The prompt from SpawnConfig is used as the system prompt (injected via `-p`
         // on every turn). The initial user input is a brief init message -- NOT the
         // system prompt again -- to avoid sending it twice (once as `-p`, once as stdin).

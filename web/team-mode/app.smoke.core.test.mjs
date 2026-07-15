@@ -13,6 +13,21 @@ import {
   flushPromises,
   flushTimers,
 } from "./app.smoke.shared.mjs";
+import fs from "node:fs";
+
+const indexHtml = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+const stylesCss = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+
+function memberButton(document, name) {
+  return document
+    .querySelectorAll("[data-member]")
+    .find((button) => button.getAttribute("data-member") === name);
+}
+
+function memberCardMarkup(document, name) {
+  const markup = document.getElementById("memberList").innerHTML;
+  return markup.match(new RegExp(`<button[^>]*data-member="${name}"[\\s\\S]*?<\\/button>`))?.[0] || "";
+}
 
 test("shows explicit empty states when no teams are available", async () => {
   const harness = createHarness({
@@ -71,6 +86,26 @@ test("restores deep link to lead activity on load", async () => {
 });
 
 
+test("orders members, single-Agent output, then the flexible main chat", () => {
+  const memberIndex = indexHtml.indexOf('class="sidebar left-pane"');
+  const leftSplitterIndex = indexHtml.indexOf('id="leftSplitter"');
+  const detailIndex = indexHtml.indexOf('id="detailPane"');
+  const detailSplitterIndex = indexHtml.indexOf('id="rightSplitter"');
+  const timelineIndex = indexHtml.indexOf('class="timeline-pane"');
+
+  assert.ok(memberIndex >= 0);
+  assert.ok(memberIndex < leftSplitterIndex);
+  assert.ok(leftSplitterIndex < detailIndex);
+  assert.ok(detailIndex < detailSplitterIndex);
+  assert.ok(detailSplitterIndex < timelineIndex);
+
+  const workspaceRule = stylesCss.match(/\.workspace\s*\{([\s\S]*?)\n\}/)?.[1] || "";
+  assert.match(
+    workspaceRule,
+    /grid-template-columns:\s*minmax\(12rem, var\(--left-pane-width\)\)\s*6px\s*minmax\(18rem, var\(--right-pane-width\)\)\s*6px\s*minmax\(0, 1fr\)/,
+  );
+});
+
 test("supports resizing panes with the separator controls", async () => {
   const payloads = basePayloads();
   const harness = createHarness({
@@ -80,11 +115,53 @@ test("supports resizing panes with the separator controls", async () => {
   await harness.start();
 
   await harness.document.getElementById("leftSplitter").dispatch("keydown", { key: "ArrowRight" });
-  await harness.document.getElementById("rightSplitter").dispatch("keydown", { key: "ArrowLeft" });
+  await harness.document.getElementById("rightSplitter").dispatch("keydown", { key: "ArrowRight" });
 
   const workspaceStyle = harness.document.getElementById("workspace").style.values;
   assert.equal(workspaceStyle.get("--left-pane-width"), "276px");
   assert.equal(workspaceStyle.get("--right-pane-width"), "376px");
+
+  await harness.document.getElementById("rightSplitter").dispatch("keydown", { key: "ArrowLeft" });
+  assert.equal(workspaceStyle.get("--right-pane-width"), "360px");
+});
+
+test("dragging the middle detail splitter follows its right edge", async () => {
+  const payloads = basePayloads();
+  const harness = createHarness({
+    fetchImpl: async (url) => payloads[url] ?? failedJson(404, "Not Found"),
+  });
+
+  await harness.start();
+
+  const splitter = harness.document.getElementById("rightSplitter");
+  await splitter.dispatch("pointerdown", { clientX: 400, pointerId: 1 });
+  await harness.dispatchWindow("pointermove", { clientX: 440 });
+  assert.equal(
+    harness.document.getElementById("workspace").style.values.get("--right-pane-width"),
+    "400px",
+  );
+  await harness.dispatchWindow("pointerup");
+
+  assert.equal(
+    harness.localStorage.getItem("team-mode-web-column-widths"),
+    JSON.stringify({ left: null, right: 400 }),
+  );
+});
+
+test("restores the persisted detail width after reload", async () => {
+  const payloads = basePayloads();
+  const harness = createHarness({
+    localStorageValues: {
+      "team-mode-web-column-widths": JSON.stringify({ left: 244, right: 412 }),
+    },
+    fetchImpl: async (url) => payloads[url] ?? failedJson(404, "Not Found"),
+  });
+
+  await harness.start();
+
+  const workspaceStyle = harness.document.getElementById("workspace").style.values;
+  assert.equal(workspaceStyle.get("--left-pane-width"), "244px");
+  assert.equal(workspaceStyle.get("--right-pane-width"), "412px");
 });
 
 test("uses fluid CSS column widths by default", async () => {
@@ -266,4 +343,132 @@ test("session tab defaults to lead when no member is selected", async () => {
 
   assert.equal(harness.context.state.selectedMemberName, "lead");
   assert.equal(harness.document.getElementById("detailTitle").textContent, "进程会话 · lead");
+});
+
+test("member cards replace recipients and Ctrl/Cmd click toggles multi-select", async () => {
+  const payloads = basePayloads();
+  const membersPayload = await payloads["/api/teams/demo/members"].json();
+  membersPayload.members.push(
+    {
+      name: "bob",
+      kind: "member",
+      roleLabel: "worker",
+      status: "active",
+      sessionState: "running",
+    },
+    {
+      name: "offline",
+      kind: "member",
+      roleLabel: "worker",
+      status: "inactive",
+      sessionState: "stopped",
+    },
+  );
+  payloads["/api/teams/demo/members"] = okJson(membersPayload);
+  const harness = createHarness({
+    fetchImpl: async (url) => payloads[url] ?? failedJson(404, "Not Found"),
+  });
+
+  await harness.start();
+  const input = harness.document.getElementById("composerInput");
+  input.value = "保留这段草稿";
+
+  await memberButton(harness.document, "alice").dispatch("click");
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["alice"]);
+  assert.equal(harness.context.state.selectedMemberName, "alice");
+  assert.equal(input.value, "保留这段草稿");
+  assert.equal(harness.document.activeElement, input);
+
+  await memberButton(harness.document, "bob").dispatch("click", { ctrlKey: true });
+  await memberButton(harness.document, "lead").dispatch("click", { metaKey: true });
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["alice", "bob", "lead"]);
+  assert.match(memberCardMarkup(harness.document, "alice"), /recipient-selected/);
+  assert.match(memberCardMarkup(harness.document, "alice"), /aria-pressed="true"/);
+  assert.match(memberCardMarkup(harness.document, "alice"), /recipient-marker/);
+  assert.match(memberCardMarkup(harness.document, "lead"), /\bactive\b/);
+
+  await memberButton(harness.document, "bob").dispatch("click", { ctrlKey: true });
+  await memberButton(harness.document, "alice").dispatch("click", { ctrlKey: true });
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["lead"]);
+
+  await memberButton(harness.document, "lead").dispatch("click", { ctrlKey: true });
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["lead"]);
+
+  await memberButton(harness.document, "offline").dispatch("click");
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["lead"]);
+  assert.equal(harness.context.state.selectedMemberName, "offline");
+  assert.match(harness.document.getElementById("composerStatus").textContent, /不可.*收件人/);
+});
+
+test("composer listbox selection updates member recipient markers without moving detail", async () => {
+  const payloads = basePayloads();
+  const membersPayload = await payloads["/api/teams/demo/members"].json();
+  membersPayload.members.push({
+    name: "bob",
+    kind: "member",
+    roleLabel: "worker",
+    status: "active",
+    sessionState: "running",
+  });
+  payloads["/api/teams/demo/members"] = okJson(membersPayload);
+  const harness = createHarness({
+    hash: "#member=lead",
+    fetchImpl: async (url) => payloads[url] ?? failedJson(404, "Not Found"),
+  });
+
+  await harness.start();
+  const select = harness.document.getElementById("composerMention");
+  select.value = "alice";
+  select.selectedOptions = [{ value: "alice" }, { value: "bob" }];
+  await select.dispatch("change");
+
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["alice", "bob"]);
+  assert.equal(harness.context.state.selectedMemberName, "lead");
+  assert.match(memberCardMarkup(harness.document, "alice"), /recipient-selected/);
+  assert.match(memberCardMarkup(harness.document, "bob"), /recipient-selected/);
+  assert.doesNotMatch(memberCardMarkup(harness.document, "lead"), /recipient-selected/);
+
+  select.selectedOptions = [];
+  select.value = "";
+  await select.dispatch("change");
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["alice", "bob"]);
+
+  harness.context.state.members = harness.context.state.members.filter(
+    (member) => member.name !== "alice" && member.name !== "bob",
+  );
+  harness.context.renderShell();
+  assert.deepEqual(Array.from(harness.context.state.composerMentions), ["lead"]);
+  assert.match(memberCardMarkup(harness.document, "lead"), /recipient-selected/);
+});
+
+test("multi-recipient member selection submits the exact mentions", async () => {
+  const payloads = basePayloads();
+  const membersPayload = await payloads["/api/teams/demo/members"].json();
+  membersPayload.members.push({
+    name: "bob",
+    kind: "member",
+    roleLabel: "worker",
+    status: "active",
+    sessionState: "running",
+  });
+  payloads["/api/teams/demo/members"] = okJson(membersPayload);
+  let submitted = null;
+  const harness = createHarness({
+    fetchImpl: async (url, options = {}) => {
+      if (url === "/api/teams/demo/rooms/main/messages" && options.method === "POST") {
+        submitted = JSON.parse(options.body);
+        return okJson({ id: "m-recipient-sync" });
+      }
+      return payloads[url] ?? failedJson(404, "Not Found");
+    },
+  });
+
+  await harness.start();
+  await memberButton(harness.document, "alice").dispatch("click");
+  await memberButton(harness.document, "bob").dispatch("click", { ctrlKey: true });
+  harness.document.getElementById("composerInput").value = "一起检查这个任务";
+  await harness.context.submitComposer();
+
+  assert.deepEqual(Array.from(submitted.mentions), ["alice", "bob"]);
+  assert.equal(submitted.body, "@alice @bob 一起检查这个任务");
 });

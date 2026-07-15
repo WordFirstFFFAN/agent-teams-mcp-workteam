@@ -185,11 +185,15 @@
 }
 
 .dash-status-dead,
+.dash-status-crashed,
+.dash-status-needs_attention,
 .task-blocked {
   color: var(--bad);
 }
 
-.dash-status-idle {
+.dash-status-idle,
+.dash-status-dormant,
+.dash-status-stopped {
   color: var(--muted);
 }
 

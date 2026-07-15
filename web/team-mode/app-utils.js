@@ -242,9 +242,12 @@ function deriveWorkerStatusMeta(member = {}, execution = {}, runtime = {}) {
     case "idle":
       return finish("muted", "static", raw, activityAt);
     case "dead":
+    case "crashed":
+    case "needs_attention":
     case "failed":
       return finish("bad", "static", raw);
     case "stopped":
+    case "dormant":
     case "paused":
       return finish("muted", "static", raw);
     case "not_spawned":

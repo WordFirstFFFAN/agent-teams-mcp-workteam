@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod runtime_workers;
 pub mod service;
 pub mod storage;
+pub mod team_registry;
 #[cfg(test)]
 mod tracing_capture;
 
@@ -18,3 +19,4 @@ pub use mcp::*;
 pub use runtime_workers::*;
 pub use service::*;
 pub use storage::*;
+pub use team_registry::*;

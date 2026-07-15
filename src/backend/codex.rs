@@ -183,6 +183,19 @@ impl CodexBackend {
             cmd.env(k, v);
         }
 
+        // Keep managed Codex shell and language runtimes on UTF-8. Explicit
+        // worker env values and inherited user values always win.
+        for (key, value) in [
+            ("PYTHONUTF8", "1"),
+            ("PYTHONIOENCODING", "utf-8"),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+        ] {
+            if !config.env.contains_key(key) && std::env::var_os(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
+
         apply_hide_window(&mut cmd);
         cmd.kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| Error::SpawnFailed {
@@ -229,26 +242,19 @@ fn ensure_global_codex_mcp_config() -> Result<()> {
     })?;
 
     let config_path = codex_home.join("config.toml");
-    let url = std::env::var("TEAM_MODE_HTTP_MCP_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8786/mcp".to_string());
 
     const BEGIN: &str = "# === BEGIN agent-teams-mcp managed (team-mode) ===";
     const END: &str = "# === END agent-teams-mcp managed (team-mode) ===";
     let block = format!(
         "{begin}\n\
-         # Auto-managed by agent-teams-mcp. Do not edit by hand — this entire\n\
-         # block is regenerated on every codex worker spawn. Remove the markers\n\
-         # to keep manual edits across spawns.\n\
-         [mcp_servers.\"team-mode\"]\n\
-         url = \"{url}\"\n\
-         bearer_token_env_var = \"TEAM_MODE_HTTP_MCP_TOKEN\"\n\
-         env_http_headers = {{ \"X-Team-Mode-Team\" = \"TEAM_MODE_TEAM\", \
-         \"X-Team-Mode-Member\" = \"TEAM_MODE_MEMBER\", \
-         \"X-Team-Mode-Worker-Id\" = \"TEAM_MODE_WORKER_ID\", \
-         \"X-Team-Mode-Project-Root\" = \"TEAM_MODE_PROJECT_ROOT\" }}\n\
-         {end}\n",
+# Auto-managed by agent-teams-mcp. The relay detects Codex as leader and\n\
+# forwards TEAM_MODE_* identity variables for managed workers.\n\
+[mcp_servers.\"team-mode\"]\n\
+command = \"team_mode_service\"\n\
+args = [\"relay\", \"--leader-client\", \"codex\"]\n\
+env_vars = [\"TEAM_MODE_TEAM\", \"TEAM_MODE_MEMBER\", \"TEAM_MODE_WORKER_ID\", \"TEAM_MODE_PROJECT_ROOT\", \"TEAM_MODE_HTTP_MCP_URL\", \"TEAM_MODE_HTTP_MCP_TOKEN\"]\n\
+{end}\n",
         begin = BEGIN,
-        url = toml_escape(&url),
         end = END,
     );
 
@@ -270,7 +276,15 @@ fn ensure_global_codex_mcp_config() -> Result<()> {
             out.push_str(&existing[after_end..]);
             out
         }
-        _ => {
+        (None, None) => {
+            if existing.contains("[mcp_servers.\"team-mode\"]")
+                || existing.contains("[mcp_servers.team-mode]")
+            {
+                return Err(Error::Other(format!(
+                    "{} already defines mcp_servers.team-mode outside the managed block",
+                    config_path.display()
+                )));
+            }
             // Append. Ensure exactly one blank line separator.
             let mut out = existing.clone();
             if !out.is_empty() && !out.ends_with("\n\n") {
@@ -282,6 +296,12 @@ fn ensure_global_codex_mcp_config() -> Result<()> {
             }
             out.push_str(&block);
             out
+        }
+        _ => {
+            return Err(Error::Other(format!(
+                "{} contains an incomplete agent-teams managed block",
+                config_path.display()
+            )));
         }
     };
 
@@ -308,12 +328,13 @@ fn ensure_global_codex_mcp_config() -> Result<()> {
     Ok(())
 }
 
-/// TOML basic-string escape — handles backslash + double-quote (the
-/// only chars that can break our generated config). We don't need
-/// full TOML escaping because the values we emit (paths and
-/// alphanumeric names) only contain those two problematic chars.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn codex_system_prompt(base: &str) -> String {
+    const UTF8_INVARIANT: &str = "Windows text encoding invariant: treat project text as UTF-8. Prefer structured or encoding-aware readers. In PowerShell use Get-Content -Encoding UTF8 when command rewriting is unavailable. Never rewrite a source file merely to repair apparent mojibake until it has been read through an explicit UTF-8 path.";
+    if base.trim().is_empty() {
+        UTF8_INVARIANT.to_string()
+    } else {
+        format!("{base}\n\n{UTF8_INVARIANT}")
+    }
 }
 
 #[async_trait]
@@ -324,7 +345,7 @@ impl AgentBackend for CodexBackend {
 
     async fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn AgentSession>> {
         let agent_name = config.name.clone();
-        let initial_prompt = config.prompt.clone();
+        let initial_prompt = codex_system_prompt(&config.prompt);
 
         info!(agent = %agent_name, "Spawning Codex agent");
 
@@ -378,7 +399,7 @@ impl AgentBackend for CodexBackend {
         send_notification(&stdin_writer, &initialized_notif).await?;
         debug!(agent = %agent_name, "Sent 'initialized' notification");
 
-        // ----- Step 3: Start a thread -----
+        // ----- Step 3: Start or exactly resume a thread -----
         let thread_id_num = next_id(&request_id);
         let cwd = config
             .cwd
@@ -391,14 +412,25 @@ impl AgentBackend for CodexBackend {
                     .to_string()
             });
 
-        let thread_req = JsonRpcRequest::new(
-            thread_id_num,
-            METHOD_THREAD_START,
-            Some(serde_json::json!({
-                "cwd": cwd,
-                "approvalPolicy": "never"
-            })),
-        );
+        let resume_session_id = config.env.get("TEAM_MODE_RESUME_SESSION_ID").cloned();
+        let (thread_method, thread_params) = match resume_session_id.as_deref() {
+            Some(session_id) => (
+                METHOD_THREAD_RESUME,
+                serde_json::json!({
+                    "threadId": session_id,
+                    "cwd": cwd,
+                    "approvalPolicy": "never"
+                }),
+            ),
+            None => (
+                METHOD_THREAD_START,
+                serde_json::json!({
+                    "cwd": cwd,
+                    "approvalPolicy": "never"
+                }),
+            ),
+        };
+        let thread_req = JsonRpcRequest::new(thread_id_num, thread_method, Some(thread_params));
         send_request(&stdin_writer, &thread_req).await?;
         let thread_resp = wait_for_response(&mut stdout_reader, thread_id_num).await?;
 
@@ -409,6 +441,7 @@ impl AgentBackend for CodexBackend {
             .and_then(|t| t.get("id"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
+            .or_else(|| resume_session_id.clone())
             .ok_or_else(|| Error::SpawnFailed {
                 name: agent_name.clone(),
                 reason: "thread/start response missing thread.id".into(),
@@ -417,7 +450,8 @@ impl AgentBackend for CodexBackend {
         debug!(
             agent = %agent_name,
             thread_id = %thread_id,
-            "Thread created"
+            resumed = resume_session_id.is_some(),
+            "Thread ready"
         );
 
         // ----- Step 4: Stash system prompt for the first real input -----

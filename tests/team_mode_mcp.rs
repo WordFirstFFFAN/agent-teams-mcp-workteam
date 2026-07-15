@@ -120,7 +120,7 @@ fn initialize_returns_capabilities() {
 }
 
 #[test]
-fn tools_list_exposes_minimal_7_surface() {
+fn tools_list_exposes_minimal_surface() {
     let dir = tempdir().unwrap();
     let mut rt = TeamModeMcpRuntime::new(dir.path());
     rt.handle_request(req(1, "initialize", None)).unwrap();
@@ -131,10 +131,11 @@ fn tools_list_exposes_minimal_7_surface() {
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
 
-    // The MCP surface: 8 tools.
+    // The MCP surface: 9 tools.
     let expected: &[&str] = &[
         "team_create",
         "team_list",
+        "team_adopt",
         "team_delete",
         "worker_add",
         "worker_list",

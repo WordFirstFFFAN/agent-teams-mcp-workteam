@@ -20,7 +20,10 @@
 | [[#ADR-026: `team_mode_service init` 支持全局安装后的任意项目初始化|ADR-026]] | Adds self-contained project initialization after `cargo install --path .`. | Active |
 | [[#ADR-028: `/lead-pending/my-teams` 信任 caller-supplied CC PID，不再二次 ancestor walk|ADR-028]] | Service trusts the hook/relay's already-resolved CC PID instead of re-walking past it. | Active |
 | [[#ADR-029: hook `fetch_my_teams` 必须 strip runtime URL 的 `/mcp` 后缀|ADR-029]] | Hook strips the `/mcp` suffix off the runtime MCP URL before appending `/lead-pending/my-teams`, fixing 100% hook non-fire. | Active |
-| [[#ADR-030: v3.1 project-root isolation for Team Mode data and lifecycle|ADR-030]] | Caller project_root scopes team data, archive/delete semantics, and dead-owner watchdog auto-archive. | Active |
+| [[#ADR-030: v3.1 project-root isolation for Team Mode data and lifecycle|ADR-030]] | Historical project-scoped identity model; project_root remains discovery context only. | Superseded by ADR-033 |
+| [[#ADR-031: async-wake Stop hook is singleton per Leader process|ADR-031]] | Prevents accumulated long-poll hook processes with a per-Leader lock and verified sweep. | Active |
+| [[#ADR-032: Client-neutral Leader and Codex UTF-8 boundary|ADR-032]] | Gives Claude/Codex equal Leader authority and protects managed Codex text boundaries. | Active |
+| [[#ADR-033: Durable global team identity and exact Worker recovery|ADR-033]] | Uses one fixed-port coordinator, global teamId registry, durable Leader sessions, exact Worker resume, and crash events. | Current default |
 
 ### Messaging
 
@@ -29,7 +32,7 @@
 | [[#ADR-007: MCP send_message 只用首行 mention block 分发|ADR-007]] | Routes `send_message` by first-line mention block or explicit `mentions`. | Active |
 | [[#ADR-019: `message.rs` inbox 子模块拆分继续执行 700 行警戒线|ADR-019]] | Splits `inbox_read` implementation out of the main message dispatch module. | Active |
 | [[#ADR-022: Lead-pending hook 重构为 per-team 文件 + asyncRewake，砍 PowerShell ancestor walk|ADR-022]] | Reworks lead-pending delivery around asyncRewake, per-team files, and atomic drain. | Active |
-| [[#ADR-023: `team_create` 对已存在 active team 执行 ownerCcPid rebind|ADR-023]] | Lets existing active teams rebind ownerCcPid after CC restart or takeover. | Active |
+| [[#ADR-023: `team_create` 对已存在 active team 执行 ownerCcPid rebind|ADR-023]] | Historical PID-rebind behavior retained only for legacy no-session teams. | Superseded by ADR-033 |
 
 ### Web
 
@@ -454,4 +457,83 @@
 - **Relation**:
   - 不替代 ADR-027/028/029，而是把它们已经修好的 transport / routing 约束落到真正的 project-scoped data model。
   - 与 ADR-020/021 配套：HTTP service 继续 durable，项目隔离只改变数据作用域，不改变 service 生命周期。
+
+## ADR-031: async-wake Stop hook is singleton per Leader process
+
+- **Date**: 2026-07-13
+- **Context**: `Stop` async-wake is a long-poll hook. Mid-turn delivery may drain
+  pending messages before the Stop hook observes them, leaving one sleeping hook
+  behind per turn and accumulating processes for the same Leader.
+- **Decision**: Each Leader process owns one atomic
+  `.agent-teams/runtime/stop-hook-<leader_pid>.lock`. A newly started async-wake
+  hook replaces the lock and sweeps only verified older
+  `team_mode_service hook async-wake` processes with the same Leader ancestor.
+  A hook that loses ownership exits cleanly. Missing or temporarily unreadable
+  lock data fails open for delivery but never broadens the sweep target.
+- **Consequences**:
+  - + Long-poll delivery remains available without unbounded hook growth.
+  - + Sweep scope is process-identity and ancestor verified; another Leader's
+    hook cannot be killed.
+  - - A malformed lock may temporarily leave one extra hook alive, preferring
+    duplicate process lifetime over lost delivery.
+
+## ADR-032: Client-neutral Leader and Codex UTF-8 boundary
+
+- **Date**: 2026-07-14
+- **Context**: Leader authority and worker-to-Leader forwarding were encoded as
+  Claude-specific behavior. Managed Codex workers on Windows also observed
+  mojibake when shell/code-page defaults disagreed with UTF-8 project files.
+- **Decision**: Leader becomes a role implemented by `LeaderClient` adapters.
+  Detection priority is explicit CLI option, `TEAM_MODE_LEADER_CLIENT`, then
+  process ancestry. Claude and Codex both install relay and lifecycle hooks and
+  have identical team authority. Durable identity uses client plus session ID;
+  PID is a live lease. Managed Codex workers receive UTF-8 runtime variables,
+  an injected UTF-8 invariant, percent-encoded non-ASCII routing paths, and a
+  Windows `PreToolUse` guard that routes supported shell commands through
+  `utf8-exec`.
+- **Consequences**:
+  - + Claude Code and Codex can both create, reconnect, adopt, supervise, and
+    receive messages from a team.
+  - + Chinese paths/messages survive the worker, relay, HTTP, log, and Web
+    boundaries.
+  - + Unknown clients degrade to durable inbox delivery instead of message loss.
+  - - Client config and hooks are loaded at process startup, so changes require a
+    full client restart.
+
+## ADR-033: Durable global team identity and exact Worker recovery
+
+- **Date**: 2026-07-15
+- **Context**: Project paths, Leader PIDs, per-project daemons, and retry-selected
+  ports produced stale bindings, duplicate coordinators, dead Workers, and wrong
+  recovery memory. ADR-023 and ADR-030 made PID/project scope part of ownership,
+  which cannot survive client, service, project-directory, or machine restart.
+- **Decision**:
+  1. One installation owns one signed `team_mode_service` coordinator and one
+     configured listener, default `127.0.0.1:8786`, for MCP/Web/hooks/SSE.
+  2. A globally unique `teamId` is the only durable team binding key. The atomic
+     registry at `~/.team-mode/registry/teams.json` maps it to data location;
+     project root is discovery/create context only.
+  3. Durable Leader attachment is `leaderClient + leaderSessionId +
+     leaderBindingGeneration`; PID is a live lease. The original session
+     reconnects automatically. A different session must call generation-checked
+     `team_adopt`.
+  4. Service restart converts live Workers to `dormant`. Reuse must resume the
+     saved Claude/Codex backend session exactly; otherwise state becomes
+     `needs_attention`, never a silent fresh-memory replacement.
+  5. Unexpected exit persists one `WorkerExited` event and one Leader message per
+     Worker `runId`, before hook delivery. Workers are never auto-restarted.
+  6. `doctor` audits the fixed and legacy port range, runtime metadata, registry,
+     duplicate team IDs, legacy daemons, and Worker lifecycle. Repair may stop a
+     process only after health/runtime/process identity agree.
+  7. `install-global` migrates known legacy MCP configuration and refuses unknown
+     custom wrappers.
+- **Consequences**:
+  - + Teams and conversation memory survive Leader/service/machine restarts and
+    project moves.
+  - + Retry cannot create alternate ports, coordinators, teams, or sessions.
+  - + Crash recovery is visible, durable, idempotent, and explicitly controlled.
+  - + ADR-023 PID takeover and ADR-030 project-root ownership are superseded for
+    session-aware teams; their legacy parsing and discovery behavior remains for
+    migration only.
+  - - Duplicate `teamId` copies require explicit operator resolution.
 

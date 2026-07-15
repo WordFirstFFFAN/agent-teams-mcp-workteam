@@ -608,7 +608,7 @@ function applyWorkerEvent(data, event) {
     {
       id: `worker-${name}`,
       label: `${name} ${lifecycle}`,
-      state: lifecycle === "dead" ? "blocked" : "active",
+      state: ["dead", "crashed", "needs_attention"].includes(lifecycle) ? "blocked" : "active",
     },
   );
 }

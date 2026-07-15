@@ -12,13 +12,15 @@ use crate::backend::codex::CodexBackend;
 use crate::backend::gemini::GeminiCliBackend;
 use crate::error::{Error, Result};
 use crate::team_mode::data_dir;
-use crate::team_mode::domain::MessageKind;
+use crate::team_mode::domain::{AudiencePolicy, LeaderClient, MessageKind};
 use crate::team_mode::mcp::resources::{inbox_uri, team_uri};
 use crate::team_mode::mcp::schemas::{ToolCallResult, ToolDescriptor, empty_object_schema};
-use crate::team_mode::runtime_workers::{RuntimeWorkerStore, STATE_STOPPED};
+use crate::team_mode::runtime_workers::{
+    RuntimeWorkerStore, STATE_RUNNING, STATE_STARTING, STATE_STOPPED,
+};
 use crate::team_mode::service::{
     InboxNotifier, InboxService, LeadPendingWriter, MemberService, MessageService, RoomService,
-    TeamService,
+    SendMessageRequest, TeamService,
 };
 use crate::team_mode::storage::{MemberStore, MessageStore, ProjectionStore, RoomStore, TeamStore};
 use crate::util::{current_cc_pid, validate_name};
@@ -254,11 +256,7 @@ impl TeamModeToolset {
             // and RUNNING. STOPPED / DEAD / FAILED are already terminal
             // states; FAILED in particular means the worker never reached
             // running, no point probing.
-            let claims_alive = matches!(
-                worker.state.as_str(),
-                crate::team_mode::runtime_workers::STATE_RUNNING
-                    | crate::team_mode::runtime_workers::STATE_STARTING
-            );
+            let claims_alive = matches!(worker.state.as_str(), STATE_RUNNING | STATE_STARTING);
             if !claims_alive {
                 continue;
             }
@@ -273,7 +271,7 @@ impl TeamModeToolset {
             if alive {
                 continue;
             }
-            let note = match stderr_log_hint {
+            let note = match stderr_log_hint.as_deref() {
                 Some(ref hint) if !hint.is_empty() => {
                     tracing::warn!(
                         event = "codex_worker.stderr_tail",
@@ -288,38 +286,106 @@ impl TeamModeToolset {
                 }
                 _ => "liveness watchdog: orchestrator reported process gone".into(),
             };
-            // Process is gone — flip the sidecar. We deliberately keep the
-            // member-store record (worker_remove handles full removal); this
-            // is purely the runtime liveness sidecar.
-            if let Err(err) = self.runtime_workers.upsert_state(
+            let failure = match self.runtime_workers.mark_crashed_if_live(
                 &worker.team,
                 &worker.name,
-                &worker.spawn_key,
-                worker.adapter.clone(),
-                crate::team_mode::runtime_workers::STATE_DEAD,
-                Some(note),
+                note,
+                stderr_log_hint,
             ) {
-                tracing::warn!(
-                    team = %worker.team,
-                    name = %worker.name,
-                    error = %err,
-                    "worker-liveness watchdog: failed to flip state to DEAD"
-                );
-                continue;
-            }
+                Ok(Some(failure)) => failure,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        team = %worker.team,
+                        name = %worker.name,
+                        error = %err,
+                        "worker-liveness watchdog: failed to persist crashed state"
+                    );
+                    continue;
+                }
+            };
+            let _ = self
+                .member_store
+                .update(&worker.team, &worker.name, |member| {
+                    if let Some(execution) = member.execution.as_mut() {
+                        execution.session_state = Some(crate::ExecutionSessionState::Crashed);
+                    }
+                });
             tracing::info!(
+                event = "worker.unexpected_exit",
                 team = %worker.team,
                 name = %worker.name,
-                "worker-liveness watchdog: flipped sidecar to DEAD (process gone)"
+                run_id = %failure.run_id,
+                failure_event_id = %failure.event_id,
+                "worker-liveness watchdog: persisted unexpected exit"
             );
             flipped += 1;
         }
+        self.deliver_worker_crash_notifications();
         flipped
+    }
+
+    fn deliver_worker_crash_notifications(&self) {
+        let pending = match self.runtime_workers.pending_crash_notifications() {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(error = %err, "worker crash notification scan failed");
+                return;
+            }
+        };
+        for (team, worker, failure) in pending {
+            let log = failure.stderr_log.as_deref().unwrap_or("not available");
+            let body = format!(
+                "@lead [Worker unexpected exit]\nTeam: {team}\nWorker: {worker}\nRun: {}\nTime: {}\nReason: {}\nLog: {log}\nAction: inspect the log, then explicitly resume with worker_add on_existing=reuse or stop this worker.",
+                failure.run_id,
+                failure.occurred_at.to_rfc3339(),
+                failure.reason
+            );
+            let sent = self.message_service.send(SendMessageRequest {
+                team_id: team.clone(),
+                room_id: "main".into(),
+                sender: worker.clone(),
+                kind: MessageKind::System,
+                subject: Some(format!("worker-exit:{}", failure.event_id)),
+                body,
+                mentions: vec![LEAD_NAME.into()],
+                visibility: Vec::new(),
+                audience_policy: Some(AudiencePolicy::Mentions),
+                reply_to: None,
+                thread_id: Some(failure.event_id.clone()),
+                expires_at: None,
+            });
+            match sent {
+                Ok(_) => {
+                    let _ = self.runtime_workers.mark_crash_notification_delivered(
+                        &team,
+                        &worker,
+                        &failure.event_id,
+                    );
+                    tracing::info!(
+                        event = "worker.exit_notification_persisted",
+                        team = %team,
+                        worker = %worker,
+                        run_id = %failure.run_id,
+                        failure_event_id = %failure.event_id,
+                        "worker crash notification delivered to durable leader queue"
+                    );
+                }
+                Err(err) => tracing::warn!(
+                    event = "worker.exit_notification_retry_pending",
+                    team = %team,
+                    worker = %worker,
+                    run_id = %failure.run_id,
+                    error = %err,
+                    "worker crash notification remains pending"
+                ),
+            }
+        }
     }
 
     pub fn lead_watchdog_tick(&self, dead_strikes: &mut HashMap<String, u32>) -> usize {
         use std::collections::HashSet;
-        use sysinfo::{Pid, ProcessesToUpdate, System};
+        use sysinfo::{ProcessesToUpdate, System};
 
         let teams = match self.team_service.list() {
             Ok(teams) => teams,
@@ -335,17 +401,17 @@ impl TeamModeToolset {
         let known_team_ids: HashSet<String> = teams.iter().map(|team| team.id.clone()).collect();
         dead_strikes.retain(|team_id, _| known_team_ids.contains(team_id));
 
-        let mut archived = 0;
+        let mut detached = 0;
         for team in teams {
             if matches!(team.status, crate::team_mode::domain::TeamStatus::Archived) {
                 dead_strikes.remove(&team.id);
                 continue;
             }
-            let Some(owner_cc_pid) = team.owner_cc_pid else {
+            let Some(leader_pid) = team.leader_pid else {
                 dead_strikes.remove(&team.id);
                 continue;
             };
-            if sys.process(Pid::from_u32(owner_cc_pid)).is_some() {
+            if leader_process_alive(&sys, leader_pid, team.leader_client) {
                 dead_strikes.remove(&team.id);
                 continue;
             }
@@ -356,7 +422,8 @@ impl TeamModeToolset {
                 event = "lead_watchdog.observation",
                 team = %team.name,
                 team_id = %team.id,
-                owner_cc_pid,
+                leader_pid,
+                leader_client = team.leader_client.as_str(),
                 consecutive_dead = *strikes,
                 grace = LEAD_WATCH_GRACE_CHECKS,
                 "lead-watchdog: owner CC missing"
@@ -366,42 +433,38 @@ impl TeamModeToolset {
             }
             dead_strikes.remove(&team.id);
 
-            match self.delete_team_with_cleanup(&team.id, false) {
-                Ok(result) => {
-                    if !result.shutdown_failures.is_empty() {
-                        tracing::warn!(
-                            event = "team.auto_archived_dead_owner.shutdown_failures",
-                            team = %team.name,
-                            team_id = %team.id,
-                            owner_cc_pid,
-                            shutdown_failures = %result.shutdown_failures.len(),
-                            "lead-watchdog: archived dead-owner team with shutdown failures"
-                        );
-                    }
+            match self
+                .team_service
+                .detach_leader_process(&team.id, leader_pid)
+            {
+                Ok(true) => {
                     tracing::info!(
-                        event = "team.auto_archived_dead_owner",
+                        event = "team.leader_process_detached",
                         team = %team.name,
                         team_id = %team.id,
-                        owner_cc_pid,
-                        shutdown_failures = %result.shutdown_failures.len(),
-                        "lead-watchdog: auto-archived dead-owner team"
+                        leader_pid,
+                        leader_client = team.leader_client.as_str(),
+                        leader_session_id = ?team.leader_session_id,
+                        "lead-watchdog: detached dead leader process; team and workers remain durable"
                     );
-                    archived += 1;
+                    detached += 1;
                 }
+                Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(
-                        event = "team.auto_archived_dead_owner.error",
+                        event = "team.leader_process_detach_failed",
                         team = %team.name,
                         team_id = %team.id,
-                        owner_cc_pid,
+                        leader_pid,
+                        leader_client = team.leader_client.as_str(),
                         error = %err,
-                        "lead-watchdog: failed to auto-archive dead-owner team"
+                        "lead-watchdog: failed to detach dead leader process"
                     );
                 }
             }
         }
 
-        archived
+        detached
     }
 
     pub(super) fn lock_loop_handles(
@@ -433,6 +496,18 @@ impl TeamModeToolset {
                 ),
             ),
             tool("team_list", "List teams.", "", empty_object_schema()),
+            tool(
+                "team_adopt",
+                "Explicitly attach this leader session to a dormant team.",
+                "Requires the current binding generation returned by team_list. Adoption never recreates the team.",
+                json_schema(
+                    &[
+                        ("team", json!({"type":"string"})),
+                        ("expected_generation", json!({"type":"integer","minimum":0})),
+                    ],
+                    &["team", "expected_generation"],
+                ),
+            ),
             tool(
                 "team_delete",
                 "Delete a team and stop all its workers.",
@@ -571,7 +646,7 @@ impl TeamModeToolset {
                 let mut sys = sysinfo::System::new();
                 sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
                 let mut archived_names: Vec<String> = Vec::new();
-                let mut orphan_names: Vec<String> = Vec::new();
+                let mut dormant_names: Vec<String> = Vec::new();
                 let decorated = teams
                     .into_iter()
                     .map(|team| {
@@ -580,17 +655,16 @@ impl TeamModeToolset {
                                 archived_names.push(team.name.clone());
                                 "archived"
                             }
-                            crate::team_mode::domain::TeamStatus::Active => match team.owner_cc_pid
-                            {
-                                Some(pid) => {
-                                    if sys.process(sysinfo::Pid::from_u32(pid)).is_some() {
-                                        "alive"
-                                    } else {
-                                        orphan_names.push(team.name.clone());
-                                        "orphan"
-                                    }
+                            crate::team_mode::domain::TeamStatus::Active => match team.leader_pid {
+                                Some(pid)
+                                    if leader_process_alive(&sys, pid, team.leader_client) =>
+                                {
+                                    "alive"
                                 }
-                                None => "unbound",
+                                Some(_) | None => {
+                                    dormant_names.push(team.name.clone());
+                                    "dormant"
+                                }
                             },
                         };
                         let mut val = serde_json::to_value(&team).unwrap_or(Value::Null);
@@ -601,7 +675,7 @@ impl TeamModeToolset {
                     })
                     .collect::<Vec<_>>();
                 let mut payload = json!({ "teams": decorated });
-                if !archived_names.is_empty() || !orphan_names.is_empty() {
+                if !archived_names.is_empty() || !dormant_names.is_empty() {
                     if let Value::Object(map) = &mut payload {
                         let mut hints = Vec::new();
                         if !archived_names.is_empty() {
@@ -618,13 +692,10 @@ impl TeamModeToolset {
                             };
                             hints.push(revive_hint);
                         }
-                        if !orphan_names.is_empty() {
+                        if !dormant_names.is_empty() {
                             hints.push(format!(
-                                "Orphan teams (owner CC has died): [{}]. \
-                                 Their workers are gone; run `team_delete name=<x>` \
-                                 on each to free the one-live-team-per-project budget. \
-                                 (team_create also auto-cleans orphans when called.)",
-                                orphan_names.join(", ")
+                                "Dormant teams remain persistent: [{}]. Resume the original leader session or explicitly call team_adopt with the current binding generation.",
+                                dormant_names.join(", ")
                             ));
                         }
                         map.insert("hint".into(), Value::String(hints.join(" ")));
@@ -632,6 +703,7 @@ impl TeamModeToolset {
                 }
                 Ok(success(payload))
             }
+            "team_adopt" => self.team_adopt(&args),
             "team_delete" => self.team_delete(&args),
             "worker_add" => self.worker_add(&args),
             "worker_remove" => self.worker_remove(&args),
@@ -640,6 +712,19 @@ impl TeamModeToolset {
             "inbox_read" => self.inbox_read(&args),
             _ => Err(Error::Other(format!("unknown tool '{name}'"))),
         }
+    }
+}
+
+fn leader_process_alive(sys: &sysinfo::System, pid: u32, client: LeaderClient) -> bool {
+    let Some(process) = sys.process(sysinfo::Pid::from_u32(pid)) else {
+        return false;
+    };
+    let name = process.name().to_string_lossy().to_ascii_lowercase();
+    let stem = name.trim_end_matches(".exe");
+    match client {
+        LeaderClient::Claude => matches!(stem, "claude" | "node"),
+        LeaderClient::Codex => matches!(stem, "codex" | "codex-cli"),
+        LeaderClient::Unknown => true,
     }
 }
 
@@ -795,6 +880,18 @@ fn optional_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>> {
         Some(_) => Err(Error::Other(format!(
             "field '{key}' must be a non-negative integer"
         ))),
+    }
+}
+
+fn required_u64(args: &Map<String, Value>, key: &str) -> Result<u64> {
+    match args.get(key) {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| Error::Other(format!("field '{key}' must be a non-negative integer"))),
+        Some(_) => Err(Error::Other(format!(
+            "field '{key}' must be a non-negative integer"
+        ))),
+        None => Err(Error::Other(format!("missing required field '{key}'"))),
     }
 }
 

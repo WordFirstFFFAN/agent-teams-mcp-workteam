@@ -119,6 +119,7 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_INITIALIZED: &str = "initialized";
 /// Start a new thread (conversation).
 pub const METHOD_THREAD_START: &str = "thread/start";
+pub const METHOD_THREAD_RESUME: &str = "thread/resume";
 /// Start a new turn within a thread.
 pub const METHOD_TURN_START: &str = "turn/start";
 /// Interrupt the current turn.

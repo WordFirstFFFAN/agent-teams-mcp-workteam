@@ -393,7 +393,9 @@ mod tests {
 
         let alice = store.get("demo", "alice").unwrap().unwrap();
         assert_eq!(alice.profile.status, MemberStatus::Removed);
-        let exec = alice.execution.expect("execution preserved for fast-resume");
+        let exec = alice
+            .execution
+            .expect("execution preserved for fast-resume");
         assert_eq!(
             exec.session_state,
             Some(crate::ExecutionSessionState::Stopped)

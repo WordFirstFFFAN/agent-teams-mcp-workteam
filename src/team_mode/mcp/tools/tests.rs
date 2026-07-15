@@ -34,6 +34,7 @@ fn list_tools_exposes_minimal_surface() {
     let expected = [
         "team_create",
         "team_list",
+        "team_adopt",
         "team_delete",
         "worker_add",
         "worker_list",
@@ -61,6 +62,30 @@ fn team_create_auto_creates_lead_member() {
 }
 
 #[test]
+fn team_create_accepts_codex_as_leader() {
+    let dir = tempdir().unwrap();
+    let tools = TeamModeToolset::new_for_test(dir.path());
+    let created = tools
+        .call_tool(
+            "team_create",
+            Some(json!({
+                "name": "codex-lead",
+                "_leader_client": "codex",
+                "_leader_pid": TEST_OWNER_CC_PID,
+                "_leader_session_id": "codex-session"
+            })),
+        )
+        .unwrap()
+        .result
+        .structured_content
+        .unwrap();
+    assert_eq!(created["leaderClient"], json!("codex"));
+    assert_eq!(created["leaderPid"], json!(TEST_OWNER_CC_PID));
+    assert_eq!(created["leaderSessionId"], json!("codex-session"));
+    assert_eq!(created["ownerCcPid"], json!(TEST_OWNER_CC_PID));
+}
+
+#[test]
 fn team_create_rebinds_existing_active_team_owner() {
     let dir = tempdir().unwrap();
     let tools = TeamModeToolset::new_for_test(dir.path());
@@ -70,6 +95,8 @@ fn team_create_rebinds_existing_active_team_owner() {
             "team_create",
             Some(json!({
                 "name": "demo",
+                "_leader_client": "codex",
+                "_leader_session_id": "session-1",
                 "_owner_cc_pid": TEST_OWNER_CC_PID
             })),
         )
@@ -84,6 +111,8 @@ fn team_create_rebinds_existing_active_team_owner() {
             "team_create",
             Some(json!({
                 "name": "demo",
+                "_leader_client": "codex",
+                "_leader_session_id": "session-1",
                 "_owner_cc_pid": 42
             })),
         )
@@ -101,6 +130,8 @@ fn team_create_rebinds_existing_active_team_owner() {
             "team_create",
             Some(json!({
                 "name": "demo",
+                "_leader_client": "codex",
+                "_leader_session_id": "session-1",
                 "_owner_cc_pid": 42
             })),
         )
@@ -114,7 +145,7 @@ fn team_create_rebinds_existing_active_team_owner() {
 }
 
 #[test]
-fn lead_watchdog_auto_archives_dead_owner_after_grace() {
+fn lead_watchdog_detaches_dead_owner_without_archiving_team() {
     let dir = tempdir().unwrap();
     let tools = TeamModeToolset::new_for_test(dir.path());
 
@@ -137,12 +168,12 @@ fn lead_watchdog_auto_archives_dead_owner_after_grace() {
     let v = team_list.result.structured_content.unwrap();
     let teams = v["teams"].as_array().unwrap();
     let team = teams.iter().find(|t| t["name"] == "demo").unwrap();
-    assert_eq!(team["status"], json!("archived"));
-    assert_eq!(team["ownerStatus"], json!("archived"));
+    assert_eq!(team["status"], json!("active"));
+    assert_eq!(team["ownerStatus"], json!("dormant"));
     let hint = v["hint"].as_str().unwrap();
     assert!(
-        hint.contains("Archived team 'demo' available"),
-        "missing archived revive hint: {hint}"
+        hint.contains("Dormant teams remain persistent"),
+        "missing durable dormant hint: {hint}"
     );
 }
 
@@ -537,6 +568,36 @@ fn worker_liveness_dead_note_keeps_stderr_local_and_redacts_events() {
     let (flipped, events) = capture_events(|| tools.worker_liveness_tick());
     assert_eq!(flipped, 1);
 
+    let crash_messages = tools
+        .message_service
+        .list_by_room("demo", "main")
+        .unwrap()
+        .into_iter()
+        .filter(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.starts_with("worker-exit:"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(crash_messages.len(), 1);
+    assert!(crash_messages[0].body.contains("Run:"));
+    assert!(crash_messages[0].body.contains("Action:"));
+    assert_eq!(tools.worker_liveness_tick(), 0);
+    let crash_message_count = tools
+        .message_service
+        .list_by_room("demo", "main")
+        .unwrap()
+        .into_iter()
+        .filter(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.starts_with("worker-exit:"))
+        })
+        .count();
+    assert_eq!(crash_message_count, 1, "one worker run must notify once");
+
     let workers = tools.runtime_workers.list_all().unwrap();
     let worker = workers
         .iter()
@@ -560,15 +621,11 @@ fn worker_liveness_dead_note_keeps_stderr_local_and_redacts_events() {
 
     let state_change = events
         .iter()
-        .find(|event| event.field("event") == Some("runtime_worker.state_change"))
-        .expect("missing runtime_worker.state_change event");
-    assert_eq!(state_change.field("reason"), Some(note));
+        .find(|event| event.field("event") == Some("worker.unexpected_exit"))
+        .expect("missing worker.unexpected_exit event");
     assert!(
-        !state_change
-            .field("reason")
-            .unwrap_or_default()
-            .contains("sk-secret-123"),
-        "state change reason leaked secret"
+        state_change.field("failure_event_id").is_some(),
+        "missing durable failure event id"
     );
 
     let stderr_tail_event = events

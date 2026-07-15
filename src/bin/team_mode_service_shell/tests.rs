@@ -51,6 +51,88 @@ fn owner_pid_from_tree_skips_wrappers_and_fails_closed_on_missing_parent() {
 }
 
 #[test]
+fn leader_detection_recognizes_codex_and_does_not_guess_generic_node() {
+    let tree = HashMap::from([
+        (
+            10,
+            ProcessRow {
+                ppid: 20,
+                name: "team_mode_service.exe".into(),
+            },
+        ),
+        (
+            20,
+            ProcessRow {
+                ppid: 30,
+                name: "cmd.exe".into(),
+            },
+        ),
+        (
+            30,
+            ProcessRow {
+                ppid: 0,
+                name: "codex.exe".into(),
+            },
+        ),
+    ]);
+    assert_eq!(
+        detect_leader_from_tree(&tree, 10),
+        Some((LeaderClient::Codex, Some(30)))
+    );
+    assert_eq!(
+        leader_pid_from_tree(&tree, 10, LeaderClient::Codex),
+        Some(30)
+    );
+
+    let node_tree = HashMap::from([
+        (
+            10,
+            ProcessRow {
+                ppid: 20,
+                name: "team_mode_service.exe".into(),
+            },
+        ),
+        (
+            20,
+            ProcessRow {
+                ppid: 0,
+                name: "node.exe".into(),
+            },
+        ),
+    ]);
+    assert_eq!(detect_leader_from_tree(&node_tree, 10), None);
+}
+
+#[test]
+fn utf8_command_hex_round_trip_preserves_chinese_text() {
+    let command = "Get-Content -Encoding UTF8 中文文件.txt";
+    let encoded = hex_encode(command.as_bytes());
+    let decoded = String::from_utf8(hex_decode(&encoded).unwrap()).unwrap();
+    assert_eq!(decoded, command);
+}
+
+#[test]
+fn drain_pending_preserves_malformed_lines_and_delivers_valid_siblings() {
+    let dir = tempdir().unwrap();
+    let pending = dir.path().join("lead_pending.jsonl");
+    fs::write(
+        &pending,
+        "{\"team\":\"demo\",\"text\":\"ok\"}\n{not-json}\n",
+    )
+    .unwrap();
+
+    let delivered = drain_pending_file(&pending);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0]["text"], json!("ok"));
+    let malformed = pending.with_extension("malformed.jsonl");
+    assert!(
+        fs::read_to_string(malformed)
+            .unwrap()
+            .contains("{not-json}")
+    );
+}
+
+#[test]
 fn service_lock_is_idempotent() {
     let dir = tempdir().unwrap();
     let runtime_dir = dir.path().join("runtime");
@@ -96,6 +178,19 @@ fn project_registration_detection_accepts_global_hook_install() {
     fs::write(
         home.path().join(".claude/settings.json"),
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"team_mode_service hook async-wake"}]}]}}"#,
+    )
+    .unwrap();
+    assert!(project_has_team_registration_with_home(project.path(), Some(home.path())).unwrap());
+}
+
+#[test]
+fn project_registration_detection_accepts_global_codex_install() {
+    let project = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    fs::write(
+        home.path().join(".codex/hooks.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"team_mode_service hook async-wake --leader-client codex"}]}]}}"#,
     )
     .unwrap();
     assert!(project_has_team_registration_with_home(project.path(), Some(home.path())).unwrap());
@@ -209,6 +304,8 @@ fn identity_cache_round_trip() {
     let cache = IdentityCache {
         session_id: "sess-1".into(),
         cached_at: "2026-05-02T00:00:00Z".into(),
+        leader_client: LeaderClient::Claude,
+        leader_pid: Some(123),
         cc_pid: Some(123),
         teams: vec![TeamEntry {
             id: "demo".into(),
@@ -216,42 +313,28 @@ fn identity_cache_round_trip() {
         }],
     };
     write_identity_cache(dir.path(), &cache).unwrap();
-    let loaded = read_identity_cache(dir.path(), "sess-1").unwrap().unwrap();
+    let loaded = read_identity_cache(dir.path(), LeaderClient::Claude, "sess-1")
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded.session_id, "sess-1");
     assert_eq!(loaded.teams.len(), 1);
 }
 
 #[test]
-fn runtime_info_candidates_use_explicit_data_dir_before_project_local() {
+fn runtime_info_candidates_ignore_project_data_dir_and_use_global_only() {
     let dir = tempdir().unwrap();
     let data_dir = tempdir().unwrap();
     let candidates = runtime_info_path_candidates(dir.path(), Some(data_dir.path())).unwrap();
-    assert_eq!(
-        candidates[0],
-        data_dir.path().join("runtime").join("http-mcp.json")
-    );
-    assert_eq!(
-        candidates[1],
-        dir.path()
-            .join(".agent-teams")
-            .join("runtime")
-            .join("http-mcp.json")
-    );
-    assert_eq!(candidates.len(), 2);
+    assert!(candidates[0].ends_with(".team-mode/runtime/http-mcp.json"));
+    assert_eq!(candidates.len(), 1);
 }
 
 #[test]
-fn runtime_info_candidates_default_to_global_then_project_local() {
+fn runtime_info_candidates_default_to_global_only() {
     let dir = tempdir().unwrap();
     let candidates = runtime_info_path_candidates(dir.path(), None).unwrap();
     assert!(candidates[0].ends_with(".team-mode/runtime/http-mcp.json"));
-    assert_eq!(
-        candidates[1],
-        dir.path()
-            .join(".agent-teams")
-            .join("runtime")
-            .join("http-mcp.json")
-    );
+    assert_eq!(candidates.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -331,13 +414,16 @@ async fn relay_lazy_spawn_polls_healthz_and_forwards_rpc() {
 
     let runtime = tokio::task::spawn_blocking(move || {
         let client = Box::leak(Box::new(http_client().unwrap()));
-        ensure_runtime_for_relay_with_spawn(
+        let expected_runtime_dir = runtime_dir.clone();
+        ensure_runtime_for_relay_with_spawn_at(
             project_root.path(),
             Some(data_dir.path()),
             client,
+            &runtime_dir,
+            port,
             move |spec| {
                 spawn_count_clone.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(spec.runtime_dir, runtime_dir);
+                assert_eq!(spec.runtime_dir, expected_runtime_dir);
                 assert_eq!(spec.port, port);
                 let runtime_dir = spec.runtime_dir.clone();
                 let start_tx = Arc::clone(&start_tx);
@@ -375,7 +461,12 @@ async fn relay_lazy_spawn_polls_healthz_and_forwards_rpc() {
 
     let headers = HttpHeaders {
         authorization: "Bearer relay-test-token".into(),
-        owner_cc_pid: Some(4321),
+        leader_client: LeaderClient::Claude,
+        leader_pid: Some(4321),
+        leader_session_id: None,
+        caller_team: None,
+        caller_member: None,
+        caller_worker_id: None,
         project_root: project_root_for_header,
     };
     let response = tokio::task::spawn_blocking(move || {
@@ -453,13 +544,16 @@ async fn relay_double_cc_race_survives_single_service_instance() {
     let run_relay = |barrier: Arc<Barrier>, spawn_attempts: Arc<AtomicUsize>| {
         let project_root = project_root.path().to_path_buf();
         let data_dir = data_dir.path().to_path_buf();
+        let runtime_dir = runtime_dir.clone();
         let start_tx = Arc::clone(&start_tx);
         tokio::task::spawn_blocking(move || {
             let client = Box::leak(Box::new(http_client().unwrap()));
-            ensure_runtime_for_relay_with_spawn(
+            ensure_runtime_for_relay_with_spawn_at(
                 &project_root,
                 Some(&data_dir),
                 client,
+                &runtime_dir,
+                port,
                 move |spec| {
                     let attempt = spawn_attempts.fetch_add(1, Ordering::SeqCst);
                     let runtime_dir = spec.runtime_dir.clone();
@@ -552,22 +646,29 @@ async fn relay_identity_mismatch_fails_friendly() {
 
     let err = thread::spawn(move || {
         let client = Box::leak(Box::new(http_client().unwrap()));
-        let err = ensure_runtime_for_relay_with_spawn(
+        let expected_runtime_dir = runtime_dir.clone();
+        let err = ensure_runtime_for_relay_with_spawn_at(
             project_root.path(),
             Some(data_dir.path()),
             client,
+            &runtime_dir,
+            port,
             move |spec| {
-                assert_eq!(spec.runtime_dir, runtime_dir);
-                fs::create_dir_all(&runtime_dir).unwrap();
-                fs::write(runtime_dir.join("http-mcp.token"), "relay-test-token").unwrap();
+                assert_eq!(spec.runtime_dir, expected_runtime_dir);
+                fs::create_dir_all(&expected_runtime_dir).unwrap();
                 fs::write(
-                    runtime_dir.join("http-mcp.json"),
+                    expected_runtime_dir.join("http-mcp.token"),
+                    "relay-test-token",
+                )
+                .unwrap();
+                fs::write(
+                    expected_runtime_dir.join("http-mcp.json"),
                     serde_json::to_string_pretty(&json!({
                         "pid": service_pid,
                         "host": "127.0.0.1",
                         "port": port,
                         "url": format!("http://127.0.0.1:{port}/mcp"),
-                        "token_file": runtime_dir.join("http-mcp.token"),
+                        "token_file": expected_runtime_dir.join("http-mcp.token"),
                         "started_at": "2026-05-02T00:00:00Z"
                     }))
                     .unwrap(),
@@ -631,7 +732,12 @@ async fn mid_turn_corrupt_identity_cache_falls_through_to_my_teams() {
             let client = http_client().unwrap();
             let headers = HttpHeaders {
                 authorization: "Bearer test-token".into(),
-                owner_cc_pid: Some(4321),
+                leader_client: LeaderClient::Claude,
+                leader_pid: Some(4321),
+                leader_session_id: None,
+                caller_team: None,
+                caller_member: None,
+                caller_worker_id: None,
                 project_root: project_root.clone(),
             };
             resolve_mid_turn_identity(&project_root, session_id, &client, &service_url, &headers)
@@ -673,7 +779,12 @@ async fn my_teams_failure_exits_one_for_mid_turn_and_async_wake() {
         let client = http_client().unwrap();
         let headers = HttpHeaders {
             authorization: "Bearer test-token".into(),
-            owner_cc_pid: Some(4321),
+            leader_client: LeaderClient::Claude,
+            leader_pid: Some(4321),
+            leader_session_id: None,
+            caller_team: None,
+            caller_member: None,
+            caller_worker_id: None,
             project_root: PathBuf::from("E:/project"),
         };
         let mid_turn = fetch_my_teams_checked(
@@ -756,7 +867,12 @@ async fn fetch_my_teams_strips_mcp_suffix_from_service_url() {
         let client = http_client().unwrap();
         let headers = HttpHeaders {
             authorization: "Bearer test-token".into(),
-            owner_cc_pid: Some(4321),
+            leader_client: LeaderClient::Claude,
+            leader_pid: Some(4321),
+            leader_session_id: None,
+            caller_team: None,
+            caller_member: None,
+            caller_worker_id: None,
             project_root: PathBuf::from("E:/project"),
         };
         fetch_my_teams_checked(
@@ -816,7 +932,12 @@ async fn relay_forwards_json_rpc_payloads() {
         let client = http_client().map_err(|err| err.to_string())?;
         let headers = HttpHeaders {
             authorization: "Bearer test-token".into(),
-            owner_cc_pid: Some(4321),
+            leader_client: LeaderClient::Claude,
+            leader_pid: Some(4321),
+            leader_session_id: None,
+            caller_team: None,
+            caller_member: None,
+            caller_worker_id: None,
             project_root: PathBuf::from("E:/project"),
         };
         forward_json_rpc_message(

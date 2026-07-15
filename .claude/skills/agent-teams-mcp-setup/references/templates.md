@@ -6,8 +6,8 @@
 
 | 文件 | 谁读 | 何时读 |
 |------|------|-------|
-| `CLAUDE.md` | Claude Code（team-lead） + claude-code worker | 会话启动 / `/compact` 后 / worker 启动 |
-| `AGENTS.md` | codex worker（默认全员 codex 都读这个） | worker 启动 |
+| `CLAUDE.md` | Claude Code Leader + claude-code worker | 会话启动 / `/compact` 后 / worker 启动 |
+| `AGENTS.md` | Codex Leader + codex worker | 会话/worker 启动 |
 
 两个文件**内容完全相同**——只是 codex CLI 和 Claude Code 找的文件名不一样。
 
@@ -27,7 +27,7 @@
 
 ## Team-Lead Control Plane
 
-- team-lead = 主对话本身，不是 spawned worker
+- team-lead = 主对话本身（Claude Code 或 Codex），不是 spawned worker；Leader 是角色，不绑定客户端
 - team-lead 拥有用户对齐、scope 控制、任务拆解、phase 转换
 - team-lead 维护项目全局事实：主 task_plan.md、decisions.md、本 CLAUDE.md
 - team-lead 决策一个工作流改进是项目本地还是回写到 agent-teams-mcp-setup
@@ -71,7 +71,7 @@ worker 收到 @ 通知后读文件，按文件干活。
 
 例：
 ```
-mcp__team-mode__send_message(team="<project>", text=
+mcp__team-mode__send_message(team="<teamId>", text=
   "@backend-dev 新任务：实现 auth 模块。
    Scope: JWT 登录 + refresh token + auth middleware。
    Success criteria: 登录/刷新/鉴权成功路径和错误路径有测试，API docs 同步。
@@ -92,7 +92,7 @@ mcp__team-mode__send_message(team="<project>", text=
 
 直接消息描述。无需 task 子目录或 review。
 ```
-mcp__team-mode__send_message(team="<project>", text="@frontend-dev 修登录表单 XSS，src/auth/login.tsx:42")
+mcp__team-mode__send_message(team="<teamId>", text="@frontend-dev 修登录表单 XSS，src/auth/login.tsx:42")
 ```
 
 ## 通讯快查
@@ -102,21 +102,21 @@ mcp__team-mode__send_message(team="<project>", text="@frontend-dev 修登录表�
 | 派任务给单个 worker | `mcp__team-mode__send_message(team, text="@<name> ...")` |
 | 派任务给多 worker | `text="@<name1> @<name2> ..."`（必须每个都明确 @） |
 | dev 找 reviewer | dev 在自己 reply 里写 `@reviewer ...`（lead 通过 lead-observability 同步看到） |
-| 看活的 worker | `mcp__team-mode__worker_list(team="<project>")` |
-| 复活死 worker | `mcp__team-mode__worker_add(team, name, on_existing="reuse")` |
+| 看活的 worker | `mcp__team-mode__worker_list(team="<teamId>")` |
+| 恢复 Worker | 原 Leader session 自动恢复 `dormant`；人工恢复用 `mcp__team-mode__worker_add(team, name, on_existing="reuse")`，必须精确恢复原 backend session |
 | 软删 worker | `mcp__team-mode__worker_remove(team, name)`（profile 保留可复活） |
-| 看 lead inbox（兜底） | `mcp__team-mode__inbox_read(team="<project>")` —— 通常不需要，Stop hook 自动推 |
+| 看 lead inbox（兜底） | `mcp__team-mode__inbox_read(team="<teamId>")` —— 通常不需要，lifecycle hook 自动推 |
 
 ## 状态自检
 
 | 看什么 | 怎么看 |
 |--------|-------|
-| Worker 列表 | `mcp__team-mode__worker_list(team)` —— sessionState alive/dead |
-| 团队列表 | `mcp__team-mode__team_list()` —— ownerStatus alive/orphan |
+| Worker 列表 | `mcp__team-mode__worker_list(team)` —— `running/dormant/crashed/needs_attention/stopped` |
+| 团队列表 | `mcp__team-mode__team_list()` —— 按全局 `teamId`、Leader session 和 binding generation 判断 |
 | 快速扫 | 并行读各 worker 的 progress.md |
 | 深入 | 读 worker findings.md（索引）然后特定 task 子目录 |
 | 方向校准 | Read `.plans/<project>/task_plan.md` |
-| 恢复项目 | Read team-snapshot.md → 检查 staleness → 用缓存 prompt 调 worker_add(on_existing=reuse) → 读各 worker findings.md 索引 |
+| 恢复项目 | 原 Leader session 先自动 revive → 检查 worker_list → 必要时精确 reuse；team-snapshot/progress 只恢复文件计划上下文 |
 
 阅读顺序：**progress（在哪）→ findings（遇到什么）→ task_plan（目标是什么）**
 
@@ -296,7 +296,7 @@ worker 间消息会丢细节。每次任务派发**必须**自包含：
 ## 1. Project Overview
 
 <1-2 句描述项目做什么>
-详细产品定义 → [docs/product.md](docs/product.md) (如有)
+详细产品定义 → `docs/product.md`（如有）
 
 ---
 
@@ -774,11 +774,11 @@ Tag Reference:
 
 ---
 
-## team-snapshot.md（最关键的复活文件）
+## team-snapshot.md（文件计划与 roster 快照）
 
-Step 4 末尾生成。允许快速团队恢复，无需重读所有 skill 文件。
+Step 4 末尾生成。它帮助 Agent 快速恢复 roster、规则和文件计划，但不取代服务保存的 durable Leader/Worker backend session。
 
-**关键：onboarding prompt 必须完整保存——不摘要、不截断、不省略。** 整段 prompt 必须和发给 worker_add 时完全一致。这是 snapshot 的全部意义：恢复时 lead 直接读这个文件，把缓存 prompt 原样传给 `worker_add(on_existing="reuse")`。prompt 不全 → worker 启动时缺协议或上下文。
+**关键：onboarding prompt 仍应完整保存——不摘要、不截断、不省略。** 这是审计与文件上下文恢复材料。`worker_add(on_existing="reuse")` 的会话事实源是服务端 Worker profile 与保存的 session ID；不得用 snapshot 创建一个 fresh replacement 冒充恢复。
 
 **何时重新生成**：skill 源文件在 snapshot 生成后更新过，lead 应重新读 skill 文件 + 重写本文件。
 
@@ -789,6 +789,7 @@ Step 4 末尾生成。允许快速团队恢复，无需重读所有 skill 文件
 > Project: <project-name>
 > Language: <English / Chinese>
 > Team Name (MCP): <team-name>
+> Durable Team ID: <globally-unique-teamId>
 >
 > Skill 源文件时间戳（用于 staleness 检测）：
 > - SKILL.md: <修改日期>
@@ -805,26 +806,21 @@ Step 4 末尾生成。允许快速团队恢复，无需重读所有 skill 文件
 
 ## 复活命令模板
 
-恢复时对每个 worker 调：
+正常情况下原 Leader session 重连会自动恢复 dormant Worker。只有自动恢复未完成或 Worker 为 `crashed/stopped` 且用户明确要求时，才对该 Worker 调：
 
 ```
 mcp__team-mode__worker_add(
-  team="<team-name>",
+  team="<teamId>",
   name="<name>",
-  adapter="<adapter>",        # 与建团时一致
-  model="<model>",            # 同上
-  cwd="<cwd>",                # 同上
-  system_prompt=<完整 onboarding prompt——见下方>,
-  env={...},                  # 同上
-  on_existing="reuse"
+  on_existing="reuse"       # 服务端复用原 adapter/model/cwd/prompt/env/session ID
 )
 ```
 
-复活后 worker 进程是新的，没有前一会话的内存。第一条 send_message 应让它读 .plans/<your-name>/progress.md 接续。
+恢复后进程/run ID 可以是新的，但 backend session ID 和会话记忆必须保持原值。第一条 send_message 可让它读 `.plans/<your-name>/progress.md` 对齐文件计划状态。
 
 ## Onboarding Prompts
 
-重要：下面每条 prompt 都是**完整、未删减**的 onboarding，与发给 worker_add 时完全一致。本文件生成时不要摘要或截断。恢复时这些 prompt 直接当 system_prompt 传给 worker_add。
+重要：下面每条 prompt 都是**完整、未删减**的 onboarding，与首次创建 Worker 时一致。本文件生成时不要摘要或截断；reuse 时服务读取持久 profile，只有显式创建新 Worker 才重新传 prompt。
 
 ### <agent-name>
 

@@ -1,5 +1,6 @@
 use agent_teams::team_mode::mcp::http_transport::{HttpMcpState, router as http_mcp_router};
 use agent_teams::team_mode::storage::TeamStore;
+use agent_teams::team_mode::team_registry::TeamRegistry;
 use agent_teams::{TeamModeMcpRuntime, TeamModeToolset, util};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -19,6 +20,23 @@ fn app(base: &std::path::Path) -> axum::Router {
         std::process::id(),
         Instant::now(),
     ))
+}
+
+fn app_with_registry(project_root: &std::path::Path, registry: TeamRegistry) -> axum::Router {
+    let base = agent_teams::team_mode::data_dir::base_dir_for_project_root(project_root);
+    let toolset = TeamModeToolset::new_with_project_root(&base, Some(project_root.to_path_buf()));
+    let runtime = TeamModeMcpRuntime::with_tool_executor(&base, Box::new(toolset));
+    http_mcp_router(
+        HttpMcpState::new(
+            runtime,
+            "test-token",
+            base,
+            project_root.join("runtime"),
+            std::process::id(),
+            Instant::now(),
+        )
+        .with_team_registry(registry),
+    )
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -46,6 +64,33 @@ fn post_with_owner(body: Value, owner_pid: u32) -> Request<Body> {
         .header("content-type", "application/json")
         .header("authorization", "Bearer test-token")
         .header("x-team-mode-owner-cc-pid", owner_pid.to_string())
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn post_with_leader(body: Value, leader_pid: u32, session_id: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer test-token")
+        .header("x-team-mode-leader-client", "codex")
+        .header("x-team-mode-leader-pid", leader_pid.to_string())
+        .header("x-team-mode-leader-session", session_id)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn post_with_project(body: Value, project_root: &std::path::Path) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer test-token")
+        .header(
+            "x-team-mode-project-root",
+            project_root.display().to_string(),
+        )
         .body(Body::from(body.to_string()))
         .unwrap()
 }
@@ -96,6 +141,15 @@ fn get_healthz() -> Request<Body> {
 }
 
 fn create_team_with_owner(base: &std::path::Path, id: &str, owner_cc_pid: u32) {
+    create_team_with_owner_and_session(base, id, owner_cc_pid, None);
+}
+
+fn create_team_with_owner_and_session(
+    base: &std::path::Path,
+    id: &str,
+    owner_cc_pid: u32,
+    session_id: Option<&str>,
+) {
     // Write the team record directly via TeamStore so the test can stage
     // arbitrary fixtures — including multi-team-per-CC layouts that the
     // TeamService::create path now rejects (`feat: cap one CC to one
@@ -112,6 +166,14 @@ fn create_team_with_owner(base: &std::path::Path, id: &str, owner_cc_pid: u32) {
         cwd: None,
         status: agent_teams::team_mode::domain::TeamStatus::Active,
         lead_member_id: Some("lead".into()),
+        leader_client: if session_id.is_some() {
+            agent_teams::team_mode::domain::LeaderClient::Codex
+        } else {
+            agent_teams::team_mode::domain::LeaderClient::Claude
+        },
+        leader_pid: Some(owner_cc_pid),
+        leader_session_id: session_id.map(str::to_string),
+        leader_binding_generation: 0,
         owner_cc_pid: Some(owner_cc_pid),
         created_at: now,
         updated_at: now,
@@ -133,14 +195,19 @@ fn lead_pending_my_teams_returns_only_teams_owned_by_resolved_cc_pid() {
     let dir = tempdir().unwrap();
     let app = app(dir.path());
     let cc_pid = std::process::id();
-    create_team_with_owner(dir.path(), "mine-a", cc_pid);
-    create_team_with_owner(dir.path(), "mine-b", cc_pid);
-    create_team_with_owner(dir.path(), "not-mine", cc_pid.saturating_add(1));
+    create_team_with_owner_and_session(dir.path(), "mine-a", cc_pid, Some("session-1"));
+    create_team_with_owner_and_session(dir.path(), "mine-b", cc_pid, Some("session-1"));
+    create_team_with_owner_and_session(
+        dir.path(),
+        "not-mine",
+        cc_pid.saturating_add(1),
+        Some("another-session"),
+    );
 
     block_on(async {
         let response = app
             .clone()
-            .oneshot(get_my_teams(cc_pid, Some("session-1")))
+            .oneshot(get_my_teams_with_owner_header(cc_pid, cc_pid))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -196,8 +263,13 @@ fn lead_pending_my_teams_uses_query_pid_not_owner_header() {
     let dir = tempdir().unwrap();
     let app = app(dir.path());
     let cc_pid = std::process::id();
-    create_team_with_owner(dir.path(), "mine", cc_pid);
-    create_team_with_owner(dir.path(), "header-owner", 999_999);
+    create_team_with_owner_and_session(dir.path(), "mine", cc_pid, Some("session-1"));
+    create_team_with_owner_and_session(
+        dir.path(),
+        "header-owner",
+        999_999,
+        Some("another-session"),
+    );
 
     block_on(async {
         let response = app
@@ -316,11 +388,136 @@ fn healthz_returns_expected_shape() {
         let body = response_json(response).await;
         assert_eq!(body["status"], json!("ok"));
         assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(body["service_signature"], json!("agent-teams-team-mode"));
         assert_eq!(body["lock_holder_pid"], json!(std::process::id()));
+        assert_eq!(body["installation_id"], json!("test-installation"));
+        assert_eq!(body["instance_id"], json!("test-instance"));
+        assert_eq!(body["process_started_at"], json!("unknown"));
+        assert!(body["binary_commit"].as_str().is_some());
         assert!(body["uptime_seconds"].as_u64().unwrap() <= 1);
         assert_eq!(
             body["runtime_dir"],
             json!(dir.path().join("runtime").display().to_string())
+        );
+    });
+}
+
+#[test]
+fn registry_routes_team_call_even_when_caller_project_is_wrong() {
+    let root = tempdir().unwrap();
+    let first = root.path().join("first");
+    let wrong = root.path().join("wrong");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&wrong).unwrap();
+    let first_base = agent_teams::team_mode::data_dir::base_dir_for_project_root(&first);
+    create_team_with_owner(&first_base, "shared-team", std::process::id());
+    let registry = TeamRegistry::new(root.path().join("home"));
+    registry.register_project(&first).unwrap();
+    let app = app_with_registry(&wrong, registry);
+
+    block_on(async {
+        let initialized = app
+            .clone()
+            .oneshot(post(json!({"jsonrpc":"2.0","id":0,"method":"initialize"})))
+            .await
+            .unwrap();
+        assert_eq!(initialized.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(post_with_project(
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":1,
+                    "method":"tools/call",
+                    "params":{"name":"worker_list","arguments":{"team":"shared-team"}}
+                }),
+                &wrong,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["result"]["structuredContent"]["workers"],
+            json!([]),
+            "unexpected response: {body}"
+        );
+    });
+}
+
+#[test]
+fn duplicate_team_id_conflicts_before_mutating_caller_project() {
+    let root = tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let first_base = agent_teams::team_mode::data_dir::base_dir_for_project_root(&first);
+    create_team_with_owner(&first_base, "duplicate", std::process::id());
+    let registry = TeamRegistry::new(root.path().join("home"));
+    registry.register_project(&first).unwrap();
+    let app = app_with_registry(&first, registry);
+    let second_base = agent_teams::team_mode::data_dir::base_dir_for_project_root(&second);
+
+    block_on(async {
+        let response = app
+            .clone()
+            .oneshot(post_with_project(
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":1,
+                    "method":"tools/call",
+                    "params":{"name":"team_create","arguments":{"name":"duplicate"}}
+                }),
+                &second,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response_json(response).await;
+        assert!(body["error"].as_str().unwrap().contains("already belongs"));
+        assert!(
+            !second_base.exists(),
+            "conflict must happen before project mutation"
+        );
+    });
+}
+
+#[test]
+fn stale_registry_binding_returns_explicit_conflict() {
+    let root = tempdir().unwrap();
+    let first = root.path().join("first");
+    let caller = root.path().join("caller");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&caller).unwrap();
+    let first_base = agent_teams::team_mode::data_dir::base_dir_for_project_root(&first);
+    create_team_with_owner(&first_base, "stale-team", std::process::id());
+    let registry = TeamRegistry::new(root.path().join("home"));
+    registry.register_project(&first).unwrap();
+    std::fs::remove_dir_all(first_base.join("stale-team")).unwrap();
+    let app = app_with_registry(&caller, registry);
+
+    block_on(async {
+        let response = app
+            .clone()
+            .oneshot(post_with_project(
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":1,
+                    "method":"tools/call",
+                    "params":{"name":"worker_list","arguments":{"team":"stale-team"}}
+                }),
+                &caller,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response_json(response).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("stale data binding")
         );
     });
 }
@@ -420,7 +617,7 @@ fn owner_header_rebinds_existing_team_owner_pid() {
         });
         let first = app
             .clone()
-            .oneshot(post_with_owner(create_body.clone(), 1234))
+            .oneshot(post_with_leader(create_body.clone(), 1234, "session-1"))
             .await
             .unwrap();
         assert_eq!(first.status(), StatusCode::OK);
@@ -429,7 +626,7 @@ fn owner_header_rebinds_existing_team_owner_pid() {
 
         let rebound = app
             .clone()
-            .oneshot(post_with_owner(create_body, 5678))
+            .oneshot(post_with_leader(create_body, 5678, "session-1"))
             .await
             .unwrap();
         assert_eq!(rebound.status(), StatusCode::OK);

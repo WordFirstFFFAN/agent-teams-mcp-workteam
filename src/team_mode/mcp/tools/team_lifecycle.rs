@@ -2,15 +2,46 @@ use super::*;
 use std::sync::Arc;
 
 use crate::ExecutionSessionState;
-use crate::team_mode::domain::{MemberKind, MemberStatus};
+use crate::team_mode::domain::{LeaderClient, MemberKind, MemberStatus};
 use crate::team_mode::mcp::resources::{inbox_uri, team_uri};
-use crate::team_mode::runtime_workers::STATE_STOPPED;
+use crate::team_mode::runtime_workers::{STATE_DORMANT, STATE_STOPPED};
 use crate::team_mode::service::{AddMemberRequest, CreateTeamRequest};
 
 use super::TeamDeletionResult;
 use super::web_open::open_team_web_ui;
 
 impl TeamModeToolset {
+    pub(super) fn team_adopt(&self, args: &Map<String, Value>) -> Result<ToolExecution> {
+        let team_id = required_identifier(args, "team")?;
+        let expected_generation = required_u64(args, "expected_generation")?;
+        let leader_pid = optional_u32(args, "_leader_pid")?
+            .or(optional_u32(args, "_owner_cc_pid")?)
+            .or_else(current_cc_pid);
+        let leader_client = optional_text(args, "_leader_client")?
+            .as_deref()
+            .and_then(LeaderClient::parse)
+            .unwrap_or(LeaderClient::Unknown);
+        let leader_session_id = optional_text(args, "_leader_session_id")?;
+
+        let team = self.team_service.adopt(
+            &team_id,
+            expected_generation,
+            leader_client,
+            leader_pid,
+            leader_session_id,
+        )?;
+        let web_status = open_team_web_ui(&self.base_dir, &team.id);
+        let mut payload = serde_json::to_value(&team)?;
+        if let Value::Object(object) = &mut payload {
+            object.insert("adopted".into(), Value::Bool(true));
+            object.insert("web".into(), web_status.to_json());
+        }
+        Ok(success_with_updates(
+            payload,
+            vec![team_uri(&team.id), inbox_uri(&team.id, LEAD_NAME)],
+        ))
+    }
+
     pub(super) fn team_create(&self, args: &Map<String, Value>) -> Result<ToolExecution> {
         let name = required_identifier(args, "name")?;
         if name == LEAD_NAME {
@@ -24,22 +55,39 @@ impl TeamModeToolset {
         // earlier silently slipped through and produced unreachable teams.
         crate::util::validate_slug_name(&name)?;
 
-        // Bind this team to the CC process that owns this MCP caller. HTTP
-        // service calls inject the already-resolved owner header; fallback
-        // stdio calls use the same Rust ancestor walk. Push routing later
-        // uses this to send worker replies only to the owner CC.
-        let owner_cc_pid = optional_u32(args, "_owner_cc_pid")?.or_else(current_cc_pid);
+        // HTTP callers provide a normalized leader identity. The deprecated
+        // owner argument remains accepted for existing Claude installations.
+        let leader_pid = optional_u32(args, "_leader_pid")?
+            .or(optional_u32(args, "_owner_cc_pid")?)
+            .or_else(current_cc_pid);
+        let explicit_client = optional_text(args, "_leader_client")?
+            .or_else(|| std::env::var("TEAM_MODE_LEADER_CLIENT").ok());
+        let leader_client = explicit_client
+            .as_deref()
+            .and_then(LeaderClient::parse)
+            .unwrap_or_else(|| {
+                if leader_pid.is_some() {
+                    LeaderClient::Claude
+                } else {
+                    LeaderClient::Unknown
+                }
+            });
+        let leader_session_id = optional_text(args, "_leader_session_id")?;
         let overwrite = optional_bool(args, "overwrite")?.unwrap_or(false);
 
-        let outcome = self.team_service.create_with_outcome(CreateTeamRequest {
-            id: Some(name.clone()),
-            name: name.clone(),
-            description: None,
-            cwd: optional_text(args, "cwd")?,
-            lead_member_id: Some(LEAD_NAME.into()),
-            owner_cc_pid,
-            overwrite,
-        })?;
+        let outcome = self.team_service.create_with_leader_outcome(
+            CreateTeamRequest {
+                id: Some(name.clone()),
+                name: name.clone(),
+                description: None,
+                cwd: optional_text(args, "cwd")?,
+                lead_member_id: Some(LEAD_NAME.into()),
+                owner_cc_pid: leader_pid,
+                overwrite,
+            },
+            leader_client,
+            leader_session_id,
+        )?;
         let team = outcome.team.clone();
 
         if self.member_service.get(&team.id, LEAD_NAME)?.is_none() {
@@ -55,12 +103,28 @@ impl TeamModeToolset {
 
         self.room_service.ensure_main_room(&team.id)?;
 
+        let (resumed_workers, worker_resume_failures) = if outcome.leader_reconnected {
+            self.resume_dormant_workers(&team.id)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let web_status = open_team_web_ui(&self.base_dir, &team.id);
         let mut response = json!(team.clone());
         if let Value::Object(obj) = &mut response {
             obj.insert("web".into(), web_status.to_json());
             if outcome.revived {
                 obj.insert("revived".into(), Value::Bool(true));
+            }
+            if outcome.leader_reconnected {
+                obj.insert("leader_reconnected".into(), Value::Bool(true));
+                obj.insert("resumed_workers".into(), json!(resumed_workers));
+                if !worker_resume_failures.is_empty() {
+                    obj.insert(
+                        "worker_resume_failures".into(),
+                        json!(worker_resume_failures),
+                    );
+                }
             }
             if let Some(restored_from) = outcome.restored_from {
                 obj.insert(
@@ -77,6 +141,55 @@ impl TeamModeToolset {
             response,
             vec![team_uri(&team.id), inbox_uri(&team.id, LEAD_NAME)],
         ))
+    }
+
+    pub(crate) fn resume_dormant_workers(&self, team_id: &str) -> (Vec<String>, Vec<Value>) {
+        let members = match self.member_service.list_active(team_id) {
+            Ok(members) => members,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    vec![json!({"team": team_id, "reason": err.to_string()})],
+                );
+            }
+        };
+        let mut resumed = Vec::new();
+        let mut failures = Vec::new();
+        for member in members {
+            if matches!(member.profile.kind, MemberKind::Lead) {
+                continue;
+            }
+            let state = self
+                .runtime_workers
+                .state_for(team_id, &member.profile.name)
+                .ok()
+                .flatten();
+            if state.as_deref() != Some(STATE_DORMANT) {
+                continue;
+            }
+            let worker_name = member.profile.name.clone();
+            let mut args = Map::new();
+            args.insert("team".into(), json!(team_id));
+            args.insert("name".into(), json!(worker_name));
+            args.insert("on_existing".into(), json!("reuse"));
+            match self.worker_add(&args) {
+                Ok(_) => resumed.push(worker_name),
+                Err(err) => failures.push(json!({
+                    "worker": worker_name,
+                    "reason": err.to_string(),
+                })),
+            }
+        }
+        (resumed, failures)
+    }
+
+    pub(crate) fn resume_dormant_workers_for_project(
+        &self,
+        project_root: PathBuf,
+        team_id: &str,
+    ) -> (Vec<String>, Vec<Value>) {
+        self.scoped_to_project_root(project_root)
+            .resume_dormant_workers(team_id)
     }
 
     pub fn delete_team_with_cleanup(
@@ -151,15 +264,13 @@ impl TeamModeToolset {
                     // members.json showing stale `running` state for
                     // archived teams — the BUG-9 we caught while debugging
                     // the stale smoke-test fixture on 2026-05-04.
-                    let _ = self.member_store.update(
-                        team_name,
-                        &record.profile.name,
-                        |m| {
+                    let _ = self
+                        .member_store
+                        .update(team_name, &record.profile.name, |m| {
                             if let Some(exec) = m.execution.as_mut() {
                                 exec.session_state = Some(ExecutionSessionState::Stopped);
                             }
-                        },
-                    );
+                        });
                 }
             }
         }

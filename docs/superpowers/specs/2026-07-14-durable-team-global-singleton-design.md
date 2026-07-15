@@ -1,7 +1,10 @@
 # Durable Team Identity and Global Singleton Service Design
 
 Date: 2026-07-14
-Status: Approved design
+Status: implemented and live-verified on 2026-07-15; recorded as ADR-033
+
+This document preserves problem/design history. Current behavior is
+authoritative in `.plans/agent-teams-v2/docs/{architecture,api-contracts,invariants}.md`.
 
 ## Summary
 

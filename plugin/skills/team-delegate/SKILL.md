@@ -6,6 +6,11 @@ Multi-agent orchestrator. Analyze task, build team with DAG, maximize parallelis
 
 **Task**: $ARGUMENTS
 
+> This skill is for temporary Claude-native/CLI delegation. If the project has
+> an existing durable Team Mode `teamId`, reuse its Workers through
+> `mcp__team-mode__*`; do not create/delete a replacement native team or treat
+> cwd/PID as ownership. Claude and Codex are both valid Team Mode Leaders.
+
 ## Execution model
 
 Two execution paths based on task type:

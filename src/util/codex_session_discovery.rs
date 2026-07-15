@@ -223,7 +223,7 @@ fn full_scan() -> Vec<CodexSessionFile> {
     walk_date_tree(&root, &mut paths);
     let mut sessions: Vec<CodexSessionFile> =
         paths.into_iter().filter_map(build_session_file).collect();
-    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.modified));
     sessions
 }
 

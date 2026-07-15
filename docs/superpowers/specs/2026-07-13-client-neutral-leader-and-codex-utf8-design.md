@@ -1,6 +1,9 @@
 # Client-Neutral Leader and Codex UTF-8 Design
 
-Status: approved design
+Status: implemented on 2026-07-15; recorded as ADR-032
+
+This is design history. Current behavior is authoritative in
+`.plans/agent-teams-v2/docs/{architecture,api-contracts,invariants}.md`.
 
 Date: 2026-07-13
 

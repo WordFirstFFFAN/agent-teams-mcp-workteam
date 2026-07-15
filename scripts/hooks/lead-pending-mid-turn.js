@@ -24,11 +24,13 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const PROJECT_ROOT = resolveProjectRoot();
 const PROBE_LOG = path.join(PROJECT_ROOT, '.agent-teams', '.mid-turn-probe.log');
-const HTTP_RUNTIME_INFO = path.join(PROJECT_ROOT, '.agent-teams', 'runtime', 'http-mcp.json');
+const TEAM_MODE_HOME = process.env.TEAM_MODE_HOME || path.join(os.homedir(), '.team-mode');
+const HTTP_RUNTIME_INFO = path.join(TEAM_MODE_HOME, 'runtime', 'http-mcp.json');
 const PROBE_START_MS = Date.now();
 const IDENTITY_CACHE_DIR = path.join(PROJECT_ROOT, '.agent-teams');
 
@@ -42,7 +44,7 @@ function resolveProjectRoot() {
         path.resolve(__dirname, '..', '..', '..'),
     ];
     for (const candidate of candidates) {
-        if (fs.existsSync(path.join(candidate, '.agent-teams', 'runtime', 'http-mcp.json'))) {
+        if (fs.existsSync(path.join(candidate, '.agent-teams'))) {
             return candidate;
         }
     }
@@ -72,7 +74,7 @@ function readEvent() {
 function readRuntimeInfo() {
     const raw = fs.readFileSync(HTTP_RUNTIME_INFO, 'utf8');
     const info = JSON.parse(raw);
-    const tokenFilePath = path.resolve(PROJECT_ROOT, info.token_file || info.tokenFile);
+    const tokenFilePath = path.resolve(info.token_file || info.tokenFile);
     const token = fs.readFileSync(tokenFilePath, 'utf8').trim();
     return {
         url: info.url || `http://${info.host || '127.0.0.1'}:${info.port || 8786}`,

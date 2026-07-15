@@ -7,8 +7,11 @@ pub enum ExecutionSessionState {
     Unknown,
     Starting,
     Running,
+    Dormant,
     Paused,
     Stopped,
+    Crashed,
+    NeedsAttention,
     Failed,
 }
 
@@ -18,8 +21,11 @@ impl ExecutionSessionState {
             ExecutionSessionState::Unknown => "unknown",
             ExecutionSessionState::Starting => "starting",
             ExecutionSessionState::Running => "running",
+            ExecutionSessionState::Dormant => "dormant",
             ExecutionSessionState::Paused => "paused",
             ExecutionSessionState::Stopped => "stopped",
+            ExecutionSessionState::Crashed => "crashed",
+            ExecutionSessionState::NeedsAttention => "needs_attention",
             ExecutionSessionState::Failed => "failed",
         }
     }
@@ -29,8 +35,11 @@ impl ExecutionSessionState {
             "unknown" => Some(Self::Unknown),
             "starting" => Some(Self::Starting),
             "running" => Some(Self::Running),
+            "dormant" => Some(Self::Dormant),
             "paused" => Some(Self::Paused),
             "stopped" => Some(Self::Stopped),
+            "crashed" | "dead" => Some(Self::Crashed),
+            "needs_attention" => Some(Self::NeedsAttention),
             "failed" => Some(Self::Failed),
             _ => None,
         }

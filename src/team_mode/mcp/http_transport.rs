@@ -12,10 +12,13 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
 use crate::team_mode::data_dir;
+use crate::team_mode::domain::LeaderClient;
 use crate::team_mode::mcp::runtime::TeamModeMcpRuntime;
 use crate::team_mode::mcp::schemas::{JsonRpcErrorResponse, JsonRpcRequest};
+use crate::team_mode::mcp::tools::TeamModeToolset;
 use crate::team_mode::service::lead_pending::PENDING_FILENAME;
 use crate::team_mode::storage::TeamStore;
+use crate::team_mode::team_registry::TeamRegistry;
 use crate::util::SHELL_WRAPPER_NAMES;
 
 const ERR_PARSE: i32 = -32700;
@@ -33,10 +36,20 @@ pub struct HttpMcpState {
     runtime_dir: Arc<PathBuf>,
     lock_holder_pid: u32,
     started_at: Instant,
+    installation_id: Arc<str>,
+    instance_id: Arc<str>,
+    process_started_at: Arc<str>,
+    binary_commit: Arc<str>,
+    team_registry: Option<TeamRegistry>,
+    toolset: Option<Arc<TeamModeToolset>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HttpCallContext {
+    pub leader_client: LeaderClient,
+    pub leader_pid: Option<u32>,
+    pub leader_session_id: Option<String>,
+    /// Deprecated compatibility mirror.
     pub owner_cc_pid: Option<u32>,
     pub caller_team: Option<String>,
     pub caller_member: Option<String>,
@@ -52,6 +65,33 @@ impl HttpMcpState {
         lock_holder_pid: u32,
         started_at: Instant,
     ) -> Self {
+        Self::new_with_identity(
+            runtime,
+            token,
+            base_dir,
+            runtime_dir,
+            lock_holder_pid,
+            started_at,
+            "test-installation",
+            "test-instance",
+            "unknown",
+            env!("TEAM_MODE_GIT_REV"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_identity(
+        runtime: TeamModeMcpRuntime,
+        token: impl Into<String>,
+        base_dir: impl Into<PathBuf>,
+        runtime_dir: impl Into<PathBuf>,
+        lock_holder_pid: u32,
+        started_at: Instant,
+        installation_id: impl Into<String>,
+        instance_id: impl Into<String>,
+        process_started_at: impl Into<String>,
+        binary_commit: impl Into<String>,
+    ) -> Self {
         Self {
             runtime: Arc::new(Mutex::new(runtime)),
             token: Arc::from(token.into()),
@@ -59,7 +99,23 @@ impl HttpMcpState {
             runtime_dir: Arc::new(runtime_dir.into()),
             lock_holder_pid,
             started_at,
+            installation_id: Arc::from(installation_id.into()),
+            instance_id: Arc::from(instance_id.into()),
+            process_started_at: Arc::from(process_started_at.into()),
+            binary_commit: Arc::from(binary_commit.into()),
+            team_registry: None,
+            toolset: None,
         }
+    }
+
+    pub fn with_team_registry(mut self, registry: TeamRegistry) -> Self {
+        self.team_registry = Some(registry);
+        self
+    }
+
+    pub fn with_toolset(mut self, toolset: Arc<TeamModeToolset>) -> Self {
+        self.toolset = Some(toolset);
+        self
     }
 }
 
@@ -80,7 +136,72 @@ pub async fn post_mcp(
         return status.into_response();
     }
 
-    let context = call_context_from_headers(&headers);
+    let mut context = call_context_from_headers(&headers);
+    let caller_project_root = context.project_root.clone();
+    if let Some(registry) = state.team_registry.as_ref() {
+        if let (Some(team_id), Some(project_root)) =
+            (created_team_id(&payload), caller_project_root.as_deref())
+        {
+            if let Err(err) = registry.assert_team_id_available(&team_id, project_root) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": err.to_string()})),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(team_id) = routed_team_id(&payload) {
+            match registry.resolve(&team_id) {
+                Ok(Some(entry)) if entry.data_dir.is_dir() => {
+                    context.project_root = Some(entry.project_root);
+                }
+                Ok(Some(entry)) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": format!(
+                                "teamId '{}' has a stale data binding at '{}'",
+                                team_id,
+                                entry.data_dir.display()
+                            )
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": err.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    if let (Some(registry), Some(project_root)) =
+        (state.team_registry.clone(), context.project_root.clone())
+    {
+        let registration =
+            tokio::task::spawn_blocking(move || registry.register_project(&project_root)).await;
+        match registration {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": err.to_string()})),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("team registry task failed: {err}")})),
+                )
+                    .into_response();
+            }
+        }
+    }
 
     // Tool handlers (worker_add etc.) call `self.async_runtime.block_on(...)`
     // internally to bridge sync→async. If we ran them on the axum/tokio
@@ -91,6 +212,7 @@ pub async fn post_mcp(
     // The Mutex is `std::sync::Mutex`; locking it inside the blocking task
     // keeps the lock duration scoped to the actual work and avoids holding
     // it across await points in the request handler.
+    let refresh_project_root = context.project_root.clone();
     let runtime = state.runtime.clone();
     let join_outcome: Result<Result<Result<Option<Value>, Value>, StatusCode>, _> =
         tokio::task::spawn_blocking(move || match runtime.lock() {
@@ -105,6 +227,18 @@ pub async fn post_mcp(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
+    if let (Some(registry), Some(project_root)) =
+        (state.team_registry.clone(), refresh_project_root)
+    {
+        match tokio::task::spawn_blocking(move || registry.register_project(&project_root)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "team registry refresh failed after MCP call")
+            }
+            Err(err) => tracing::error!(error = %err, "team registry refresh task failed"),
+        }
+    }
+
     match outcome {
         Ok(Some(value)) => (
             StatusCode::OK,
@@ -114,6 +248,51 @@ pub async fn post_mcp(
             .into_response(),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(value) => (StatusCode::OK, Json(value)).into_response(),
+    }
+}
+
+fn created_team_id(payload: &Value) -> Option<String> {
+    tool_argument(payload, "team_create", "name")
+}
+
+fn routed_team_id(payload: &Value) -> Option<String> {
+    for (tool, field) in [
+        ("team_adopt", "team"),
+        ("team_delete", "name"),
+        ("worker_add", "team"),
+        ("worker_remove", "team"),
+        ("worker_list", "team"),
+        ("send_message", "team"),
+        ("inbox_read", "team"),
+    ] {
+        if let Some(value) = tool_argument(payload, tool, field) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn tool_argument(payload: &Value, tool_name: &str, field: &str) -> Option<String> {
+    match payload {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| tool_argument(item, tool_name, field)),
+        Value::Object(request)
+            if request.get("method").and_then(Value::as_str) == Some("tools/call")
+                && request
+                    .get("params")
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str)
+                    == Some(tool_name) =>
+        {
+            request
+                .get("params")
+                .and_then(|params| params.get("arguments"))
+                .and_then(|arguments| arguments.get(field))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }
+        _ => None,
     }
 }
 
@@ -141,9 +320,14 @@ pub async fn get_healthz(State(state): State<HttpMcpState>) -> Response {
         Json(json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
+            "service_signature": "agent-teams-team-mode",
             "uptime_seconds": state.started_at.elapsed().as_secs(),
             "runtime_dir": state.runtime_dir.display().to_string(),
             "lock_holder_pid": state.lock_holder_pid,
+            "installation_id": state.installation_id.as_ref(),
+            "instance_id": state.instance_id.as_ref(),
+            "process_started_at": state.process_started_at.as_ref(),
+            "binary_commit": state.binary_commit.as_ref(),
         })),
     )
         .into_response()
@@ -184,7 +368,9 @@ fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
 fn call_context_from_headers(headers: &HeaderMap) -> HttpCallContext {
     let raw_project_root = header_str(headers, "x-team-mode-project-root");
     let project_root_present = headers.contains_key("x-team-mode-project-root");
-    let project_root = raw_project_root.map(percent_decode_lossy).map(PathBuf::from);
+    let project_root = raw_project_root
+        .map(percent_decode_lossy)
+        .map(PathBuf::from);
     // BUG-11 deep-debug: log per-call routing input. The client (codex /
     // claude-code MCP) may silently strip headers with non-ASCII bytes
     // (RFC 7230 forbids them in field-content), and the user observed
@@ -199,9 +385,25 @@ fn call_context_from_headers(headers: &HeaderMap) -> HttpCallContext {
         project_root_resolved = ?project_root.as_ref().map(|p| p.display().to_string()),
         "received MCP call routing context"
     );
+    let legacy_pid =
+        header_str(headers, "x-team-mode-owner-cc-pid").and_then(|value| value.parse::<u32>().ok());
+    let leader_pid = header_str(headers, "x-team-mode-leader-pid")
+        .and_then(|value| value.parse::<u32>().ok())
+        .or(legacy_pid);
+    let leader_client = header_str(headers, "x-team-mode-leader-client")
+        .and_then(LeaderClient::parse)
+        .unwrap_or_else(|| {
+            if legacy_pid.is_some() {
+                LeaderClient::Claude
+            } else {
+                LeaderClient::Unknown
+            }
+        });
     HttpCallContext {
-        owner_cc_pid: header_str(headers, "x-team-mode-owner-cc-pid")
-            .and_then(|value| value.parse::<u32>().ok()),
+        leader_client,
+        leader_pid,
+        leader_session_id: header_str(headers, "x-team-mode-leader-session").map(str::to_string),
+        owner_cc_pid: leader_pid,
         caller_team: header_str(headers, "x-team-mode-team").map(str::to_string),
         caller_member: header_str(headers, "x-team-mode-worker-id")
             .or_else(|| header_str(headers, "x-team-mode-member"))
@@ -329,8 +531,16 @@ pub fn inject_http_context(payload: &mut Value, context: &HttpCallContext) {
     let Value::Object(arguments) = arguments else {
         return;
     };
-    if let Some(pid) = context.owner_cc_pid {
+    arguments.insert(
+        "_leader_client".into(),
+        json!(context.leader_client.as_str()),
+    );
+    if let Some(pid) = context.leader_pid {
+        arguments.insert("_leader_pid".into(), json!(pid));
         arguments.insert("_owner_cc_pid".into(), json!(pid));
+    }
+    if let Some(session_id) = context.leader_session_id.as_deref() {
+        arguments.insert("_leader_session_id".into(), json!(session_id));
     }
     let caller = context
         .caller_member
@@ -364,6 +574,8 @@ pub struct MyTeamsQuery {
     /// caching; future versions may use it for cross-validation.
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub leader_client: Option<String>,
 }
 
 /// `GET /lead-pending/my-teams?pid=<n>&session_id=<sid>`
@@ -396,6 +608,11 @@ pub async fn get_my_teams(
 
     let context = call_context_from_headers(&headers);
     let base_dir = base_dir_from_context(&state, &context);
+    let resume_project_root = context.project_root.clone().or_else(|| {
+        base_dir
+            .parent()
+            .map(|project_root| project_root.to_path_buf())
+    });
     let result: Result<Value, String> = tokio::task::spawn_blocking(move || {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
         let mut sys = System::new_with_specifics(
@@ -412,27 +629,72 @@ pub async fn get_my_teams(
         // `node.exe`), breaking owner matching. Sanity-check it isn't an
         // obvious shell wrapper to catch buggy callers loudly instead of
         // silently mis-routing.
-        let cc_pid = q.pid;
+        let leader_pid = q.pid;
         let proc = sys
-            .process(Pid::from_u32(cc_pid))
-            .ok_or_else(|| format!("caller-supplied cc_pid={cc_pid} not found in process list"))?;
+            .process(Pid::from_u32(leader_pid))
+            .ok_or_else(|| format!("caller-supplied leader_pid={leader_pid} not found in process list"))?;
         let name_lc = proc.name().to_string_lossy().to_lowercase();
         let stem = name_lc.trim_end_matches(".exe");
         if SHELL_WRAPPER_NAMES.contains(&stem) {
             return Err(format!(
-                "caller-supplied cc_pid={cc_pid} is a shell wrapper ({stem}); \
+                "caller-supplied leader_pid={leader_pid} is a shell wrapper ({stem}); \
                  caller must walk past wrappers before calling /my-teams"
+            ));
+        }
+        let requested_client = q
+            .leader_client
+            .as_deref()
+            .and_then(LeaderClient::parse);
+        let process_matches_client = match requested_client {
+            Some(LeaderClient::Claude) => matches!(stem, "claude" | "node"),
+            Some(LeaderClient::Codex) => matches!(stem, "codex" | "codex-cli"),
+            Some(LeaderClient::Unknown) | None => true,
+        };
+        if !process_matches_client {
+            return Err(format!(
+                "caller-supplied leader_pid={leader_pid} process '{stem}' does not match leader client {:?}",
+                requested_client
             ));
         }
 
         let store = TeamStore::new((*base_dir).clone());
-        let teams = store
+        let mut teams = store
             .list()
             .map_err(|err| format!("team_store.list failed: {err}"))?;
+        for team in teams.iter_mut().filter(|team| {
+            let session_match = q.session_id.as_deref().is_some_and(|session_id| {
+                team.leader_session_id.as_deref() == Some(session_id)
+                    && requested_client
+                        .map(|client| client == team.leader_client)
+                        .unwrap_or(true)
+            });
+            if q.session_id.is_some() {
+                session_match
+            } else {
+                team.leader_pid == Some(leader_pid) && team.leader_session_id.is_none()
+            }
+        }) {
+            let next_client = requested_client.unwrap_or(team.leader_client);
+            if team.leader_session_id != q.session_id
+                || team.leader_client != next_client
+                || team.leader_pid != Some(leader_pid)
+            {
+                team.set_leader(next_client, Some(leader_pid), q.session_id.clone());
+                team.updated_at = chrono::Utc::now();
+                store
+                    .save(team)
+                    .map_err(|err| format!("team_store.save failed: {err}"))?;
+            }
+        }
 
         let matched: Vec<Value> = teams
             .into_iter()
-            .filter(|t| t.owner_cc_pid == Some(cc_pid))
+            .filter(|team| {
+                team.leader_pid == Some(leader_pid)
+                    && q.session_id.as_deref().is_none_or(|session_id| {
+                        team.leader_session_id.as_deref() == Some(session_id)
+                    })
+            })
             .map(|t| {
                 let pending_path = base_dir.join(&t.id).join(PENDING_FILENAME);
                 json!({
@@ -445,14 +707,17 @@ pub async fn get_my_teams(
         tracing::info!(
             event = "lead_pending.my_teams_query",
             caller_pid = q.pid,
-            resolved_cc_pid = cc_pid,
+            resolved_leader_pid = leader_pid,
+            leader_client = ?q.leader_client,
             session_id = ?q.session_id,
             team_count = matched.len(),
             "served /lead-pending/my-teams"
         );
 
         Ok(json!({
-            "cc_pid": cc_pid,
+            "leader_pid": leader_pid,
+            "leader_client": q.leader_client,
+            "cc_pid": leader_pid,
             "session_id": q.session_id,
             "teams": matched,
         }))
@@ -462,7 +727,36 @@ pub async fn get_my_teams(
     .and_then(|inner| inner);
 
     match result {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(value) => {
+            if let (Some(toolset), Some(project_root)) =
+                (state.toolset.clone(), resume_project_root)
+            {
+                let team_ids = value
+                    .get("teams")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|team| team.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if !team_ids.is_empty() {
+                    tokio::task::spawn_blocking(move || {
+                        for team_id in team_ids {
+                            let (resumed, failures) = toolset
+                                .resume_dormant_workers_for_project(project_root.clone(), &team_id);
+                            tracing::info!(
+                                event = "team.leader_session_revived",
+                                team_id = %team_id,
+                                resumed_workers = resumed.len(),
+                                resume_failures = failures.len(),
+                                "original leader session reconnected; dormant worker resume attempted"
+                            );
+                        }
+                    });
+                }
+            }
+            (StatusCode::OK, Json(value)).into_response()
+        }
         Err(message) => {
             tracing::error!(
                 event = "lead_pending.my_teams_failed",
@@ -543,6 +837,27 @@ mod tests {
     }
 
     #[test]
+    fn new_leader_headers_override_legacy_owner_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-team-mode-leader-client",
+            axum::http::HeaderValue::from_static("codex"),
+        );
+        headers.insert(
+            "x-team-mode-leader-pid",
+            axum::http::HeaderValue::from_static("222"),
+        );
+        headers.insert(
+            "x-team-mode-owner-cc-pid",
+            axum::http::HeaderValue::from_static("111"),
+        );
+        let context = call_context_from_headers(&headers);
+        assert_eq!(context.leader_client, LeaderClient::Codex);
+        assert_eq!(context.leader_pid, Some(222));
+        assert_eq!(context.owner_cc_pid, Some(222));
+    }
+
+    #[test]
     fn injects_owner_and_worker_context_into_tools_call() {
         let mut payload = json!({
             "jsonrpc": "2.0",
@@ -554,6 +869,9 @@ mod tests {
             }
         });
         let context = HttpCallContext {
+            leader_client: LeaderClient::Codex,
+            leader_pid: Some(1234),
+            leader_session_id: Some("session-1".into()),
             owner_cc_pid: Some(1234),
             caller_team: Some("demo".into()),
             caller_member: Some("alice".into()),
@@ -563,6 +881,9 @@ mod tests {
         inject_http_context(&mut payload, &context);
 
         let args = &payload["params"]["arguments"];
+        assert_eq!(args["_leader_client"], json!("codex"));
+        assert_eq!(args["_leader_pid"], json!(1234));
+        assert_eq!(args["_leader_session_id"], json!("session-1"));
         assert_eq!(args["_owner_cc_pid"], json!(1234));
         assert_eq!(args["_caller_member"], json!("alice"));
         assert_eq!(args["_caller_team"], json!("demo"));

@@ -13,23 +13,6 @@ function renderShell() {
   renderFooter();
 }
 
-/// Recipient candidates for the composer's @ dropdown.
-///
-/// Order: lead first (so it's the natural default), then alphabetized
-/// active workers. Synthetic `user` is excluded — sending @user to yourself
-/// is rejected by the server's self-mention guard, so showing it is
-/// guaranteed-fail UX.
-function composerRecipientCandidates() {
-  const all = state.members || [];
-  const lead = all.find((m) => m.kind === "lead");
-  const workers = all
-    .filter((m) => m.kind !== "lead")
-    .filter((m) => m.name !== "user")
-    .filter((m) => (m.status || "active") === "active")
-    .sort((a, b) => a.name.localeCompare(b.name));
-  return lead ? [lead, ...workers] : workers;
-}
-
 function renderComposer() {
   const form = document.getElementById("composerForm");
   if (!form) return;
@@ -50,9 +33,7 @@ function renderComposer() {
   }
 
   const candidates = composerRecipientCandidates();
-  const candidateNames = new Set(candidates.map((m) => m.name));
-  const previous = (state.composerMentions || []).filter((name) => candidateNames.has(name));
-  const chosen = previous.length ? previous : candidates[0] ? [candidates[0].name] : [];
+  const chosen = reconcileComposerMentions();
 
   // Repopulate the <select> only when the membership list changed; otherwise
   // re-renders during typing would reset the focused option to the first
@@ -68,10 +49,14 @@ function renderComposer() {
     select.dataset.populatedFor = desired;
   }
   if (chosen.length) {
-    state.composerMentions = chosen;
     select.value = chosen[0];
     Array.from(select.options || []).forEach((option) => {
       option.selected = chosen.includes(option.value);
+    });
+  } else {
+    select.value = "";
+    Array.from(select.options || []).forEach((option) => {
+      option.selected = false;
     });
   }
 
@@ -218,14 +203,24 @@ function renderLeftPane() {
   } else if (state.members.length === 0) {
     memberList.innerHTML = `<div class="empty">${t("noMembers")}</div>`;
   } else {
+    const recipientNames = new Set(reconcileComposerMentions());
+    const sendableNames = new Set(composerRecipientCandidates().map((member) => member.name));
     memberList.innerHTML = membersForDisplay()
       .map((member) => {
-        const active = member.name === state.selectedMemberName ? " active" : "";
+        const active = member.name === state.selectedMemberName;
+        const recipientSelected = recipientNames.has(member.name);
+        const sendable = sendableNames.has(member.name);
+        const classes = ["list-button"];
+        if (active) classes.push("active");
+        if (recipientSelected) classes.push("recipient-selected");
         const hue = senderHue(member.name);
+        const recipientMarker = recipientSelected
+          ? `<span class="recipient-marker" title="${escapeAttr(t("composerRecipientSelected"))}" aria-hidden="true">@</span>`
+          : "";
         return `
-          <button class="list-button${active}" type="button" data-member="${escapeHtml(member.name)}" style="--sender-hue: ${hue}">
+          <button class="${classes.join(" ")}" type="button" data-member="${escapeAttr(member.name)}" aria-pressed="${recipientSelected ? "true" : "false"}" aria-label="${escapeAttr(memberRecipientLabel(member, sendable))}" title="${escapeAttr(memberRecipientLabel(member, sendable))}" style="--sender-hue: ${hue}">
             <div class="message-head">
-              ${renderSenderBadge(member.name, member.kind)}
+              <span class="member-identity">${renderSenderBadge(member.name, member.kind)}${recipientMarker}</span>
               ${renderMemberStatus(member)}
             </div>
             <div class="subtle">${escapeHtml(label(member.roleLabel || ""))}</div>
@@ -236,15 +231,11 @@ function renderLeftPane() {
   }
 
   document.querySelectorAll("[data-member]").forEach((button) => {
-    button.addEventListener("click", async (event) => {
+    button.addEventListener("click", (event) => {
       event.stopPropagation();
-      state.selectedMemberName = button.getAttribute("data-member");
-      state.selectedMessageId = null;
-      state.detailTab = "session";
-      clearMemberDetailCache();
-      state.detailError = "";
-      setDeepLink("member", state.selectedMemberName);
-      renderShell();
+      activateMemberFromList(button.getAttribute("data-member"), {
+        additive: Boolean(event.ctrlKey || event.metaKey),
+      });
     });
   });
 }
@@ -758,7 +749,6 @@ function renderEmptyOrErrorBanner() {
 
 Object.assign(globalThis, {
   renderShell,
-  composerRecipientCandidates,
   composerRecipientLabel,
   renderComposer,
   submitComposer,

@@ -14,6 +14,7 @@
     <script src="/app-utils.js"></script>
     <script src="/app-api.js"></script>
     <script src="/app-diagnostics.js"></script>
+    <script src="/app-recipients.js"></script>
     <script src="/app-render.js"></script>
     <script src="/app-conversation.js"></script>
     <script src="/app-dashboard-render.js"></script>
@@ -78,6 +79,29 @@
             title="拖动调整左侧栏宽度"
           ></div>
 
+          <aside class="sidebar detail-pane" id="detailPane">
+            <section class="pane-section">
+              <div class="section-title" id="detailPaneTitle">详情面板</div>
+              <div class="detail-tabs" role="tablist" aria-label="单 Agent 输出面板内容">
+                <button class="detail-tab active" id="sessionTabButton" type="button">会话</button>
+                <button class="detail-tab" id="detailTabButton" type="button">详情</button>
+                <button class="detail-tab" id="diagnosticsTabButton" type="button">诊断</button>
+              </div>
+              <div class="detail-title" id="detailTitle">未选择</div>
+              <div class="detail-body" id="detailBody">请选择消息或成员。</div>
+            </section>
+          </aside>
+
+          <div
+            class="splitter"
+            id="rightSplitter"
+            role="separator"
+            tabindex="0"
+            aria-orientation="vertical"
+            aria-label="调整详情栏宽度"
+            title="拖动调整详情栏宽度"
+          ></div>
+
           <section class="timeline-pane">
             <div class="pane-header">
               <div>
@@ -111,29 +135,6 @@
               <div class="composer-status muted" id="composerStatus" aria-live="polite"></div>
             </form>
           </section>
-
-          <div
-            class="splitter"
-            id="rightSplitter"
-            role="separator"
-            tabindex="0"
-            aria-orientation="vertical"
-            aria-label="调整详情栏宽度"
-            title="拖动调整详情栏宽度"
-          ></div>
-
-          <aside class="sidebar detail-pane" id="detailPane">
-            <section class="pane-section">
-              <div class="section-title" id="detailPaneTitle">详情面板</div>
-              <div class="detail-tabs" role="tablist" aria-label="右侧栏内容">
-                <button class="detail-tab active" id="sessionTabButton" type="button">会话</button>
-                <button class="detail-tab" id="detailTabButton" type="button">详情</button>
-                <button class="detail-tab" id="diagnosticsTabButton" type="button">诊断</button>
-              </div>
-              <div class="detail-title" id="detailTitle">未选择</div>
-              <div class="detail-body" id="detailBody">请选择消息或成员。</div>
-            </section>
-          </aside>
         </main>
 
         <section

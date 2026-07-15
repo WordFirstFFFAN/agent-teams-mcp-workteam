@@ -1,8 +1,8 @@
 # agent-teams-v2 - Main Plan
 
-> Status: **全部主线 + 全部 P5 backlog (B1~B7) 闭环**；项目可发布状态。Session 7~12 落地 ADR-019~030（latest ADR-030：v3.1 project-root isolation + archive/delete/watchdog 语义闭环，task v3.1 已 closed）。
+> Status: **ADR-033 Durable Team global-singleton implementation and documentation sync complete.** Historical P0-P5 and v3.1 work remains recorded below.
 > Created: 2026-04-26
-> Updated: 2026-05-04 Session 12（v3.1 project isolation refactor：Step 1~4 complete, Step 5 docs closeout in progress；latest ADR-030）
+> Updated: 2026-07-15（Claude/Codex client-neutral Leader、global `teamId` registry、single port 8786、exact Worker resume、crash notification、Codex UTF-8、legacy reconciliation；latest ADR-033）
 > Team: agent-teams-v2 (backend-dev/codex, frontend-dev/codex, researcher/codex, e2e-tester/codex, reviewer/codex, custodian/codex)
 > Decision Log: .plans/agent-teams-v2/decisions.md
 
@@ -10,15 +10,25 @@
 
 ## 1. Project Overview
 
-在现有 agent-teams-mcp（Rust + axum 的 team-mode MCP server，自带 Web UI 在 http://127.0.0.1:8787）基础上，做两件事：
+当前系统是 Rust + Axum 的全局 Team Mode 单例服务。MCP、Web、health、hooks 和 SSE 共用 `http://127.0.0.1:8786`；团队页面为 `/teams/<teamId>`。Claude Code 与 Codex 均可担任 Leader。
+
+2026-07-15 当前目标已经从旧的“项目路径隔离”演进为：
+
+1. **持久团队身份** — 现有团队只按全局唯一 `teamId` 路由，项目路径只用于发现和创建。
+2. **持久会话恢复** — 原 Leader session 重连时自动恢复 dormant Worker 的原 backend session；不同 Leader session 必须 generation-checked `team_adopt`。
+3. **稳定运行面** — 一台机器一个协调器、固定端口、无自动换端口、旧 daemon/config 可诊断迁移。
+4. **可靠故障通知** — Worker 意外退出按 run 幂等持久通知 Leader，不自动重启。
+5. **客户端对等** — Claude/Codex 都能转发 Worker 消息；Codex Windows 文本/命令边界使用 UTF-8 防护。
+
+以下两项是本计划最初的产品范围，保留作为历史工作记录：
 
 1. **可视化扩展** — 扩展现有 Web UI（`web/team-mode/index.html`），加 dashboard、worker 状态面板、任务进度面板、日志查看
 2. **继续开发后端能力** — 给可视化所需的 API/事件流补齐，并按需推进 `src/team_mode/` 的功能演进
 
 代码路径速览：
 - 后端 HTTP service（ADR-020 默认）：`src/bin/team_mode_service.rs` + `src/team_mode/`（含 service / mcp / mcp/http_transport / runtime_workers）；端口 8786
-- 后端 stdio MCP + daemon（fallback / rollback only，ADR-020 已退役默认）：`src/bin/team_mode_mcp.rs` + `src/team_mode_daemon/`
-- 后端 Web 服务：`src/team_mode_web/`；端口 8787
+- 后端 stdio compatibility binaries（fallback / migration only）：`src/bin/team_mode_mcp.rs` + `src/team_mode_daemon/`
+- 后端 Web read model：`src/team_mode_web/`；由全局服务的 8786 listener 托管
 - 前端：`web/team-mode/index.html`（vanilla HTML，单文件）
 - Plugin / 安装脚本：`plugin/`、`scripts/setup.{sh,ps1}`、`scripts/team-mode-service.ps1`（HTTP service 启停）
 - Hook 脚本（ADR-022 default）：`scripts/hooks/lead-pending-async-wake.js` + `lead-pending-mid-turn.js`
@@ -95,9 +105,22 @@
 
 ## 5. Current Phase
 
-**全部主线 + 全部 P5 backlog (B1~B7) 闭环**；v3 Phase 2d docs closeout ready-for-review。项目可发布状态。
+**ADR-031~033 实现已完成，当前进行最终 Doc-Code/Agent-Prompt 同步。** 旧 P0-P5 backlog 已闭环。
 
-### Last verified CI snapshot (2026-04-30 backend-dev ADR-023 rebind 任务后，全 P5 + ADR-019~023 闭环)
+### 2026-07-15 implementation verification
+
+- One signed coordinator on `127.0.0.1:8786`; no legacy daemon or alternate listener.
+- `workteam-dev` recovered its original Codex Leader session and two original
+  Worker thread IDs.
+- Forced Worker exit produced exactly one durable notification, no automatic
+  restart, and explicit reuse recovered the same backend session.
+- `python scripts/run_ci.py`: PASS (Golden Rules 0 FAIL, fmt, clippy, both
+  workspace test modes).
+- `node web/team-mode/app.smoke.test.mjs`: 42/42 PASS.
+- `team_mode_service doctor`: no pending repairs, duplicate team IDs, or Worker
+  lifecycle issues.
+
+### Historical CI snapshot (2026-04-30; superseded by the 2026-07-15 snapshot above)
 - Golden Rules: 0 FAIL（GR-1 file-size 既有 WARN，不阻塞）
 - cargo fmt --check: PASS
 - cargo clippy --all-targets -- -D warnings: PASS
@@ -109,7 +132,7 @@
 - E2E (Playwright MCP markdown playbook): 5/5 journey PASS（2026-04-28 baseline，未重跑）
 
 ### ADRs（全部）
-ADR-001 ~ 007 主线 → 008 mutex policy → 009 bundle revision hash → 010 structured logs → 011 file-size refactor + 700 阈值守护 → 012 dev bundle env switch → 013 walk-ancestor `current_cc_pid` 替代裸 parent PID → 014 D16 worker 网络命令受限决策废止（→ D18） → 015 codex worker 默认 reasoning_effort = high（可被 worker_add 显式覆盖） → 016 (HOLD) AGENTS.md→CLAUDE.md 合并 PoC 等 ChatGPT Plus quota → 017 MCP 进程加 parent CC liveness watchdog + 启动 zombie sweep → 018 sweep/watchdog 用 ancestor 链 + 进程名验证（治本 ADR-017 PID 复用 + worker MCP relay 误杀） → 019 message.rs 拆 inbox 子模块 → 020 全切本地 HTTP service 退役 stdio MCP / daemon RPC → 021 service lead-watchdog 降级 observability + sync tool 走 spawn_blocking → 022 Lead-pending hook 重构 per-team 文件 + asyncRewake，砍 PowerShell ancestor walk（hook 端 0 ms / 旧 4200 ms）+ atomic rename drain 防双注入 → **023 team_create 已存在 team 时 rebind ownerCcPid + updatedAt（修 ADR-022 follow-up，hook 路由不再因 CC 重启失效）**
+ADR-001~022 见 decision log → 023 legacy PID rebind（已被 ADR-033 取代） → 024 per-team Web events → 025 migration/PID fail-closed → 026 project init → 027 global relay/install → 028 caller PID reference point → 029 hook base URL → 030 project-root ownership（已被 ADR-033 取代） → 031 async-wake per-Leader singleton → 032 Claude/Codex client-neutral Leader + Codex UTF-8 → **033 global `teamId` registry + fixed-port singleton + durable Leader session + exact Worker resume + idempotent crash notification（current）**。
 
 ---
 

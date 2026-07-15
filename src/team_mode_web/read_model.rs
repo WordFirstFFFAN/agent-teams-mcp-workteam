@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::runtime::ExecutionSessionState;
-use crate::team_mode::domain::{MemberKind, MemberStatus, Message, MessageKind, Team};
+use crate::team_mode::domain::{MemberKind, MemberStatus, Message, MessageKind, Team, TeamStatus};
 use crate::team_mode::service::{AddMemberRequest, SendMessageRequest};
 use crate::util::{codex_session_discovery, session_discovery};
 
@@ -237,6 +237,11 @@ fn team_summary_view(state: &TeamModeWebState, team: &Team) -> Result<TeamSummar
         cwd: team.cwd.clone(),
         status: team.status.clone(),
         lead_member_id: team.lead_member_id.clone(),
+        leader_client: team.leader_client,
+        leader_pid: team.leader_pid,
+        leader_session_id: team.leader_session_id.clone(),
+        leader_binding_generation: team.leader_binding_generation,
+        runtime_state: team_runtime_state(team).into(),
         owner_cc_pid: team.owner_cc_pid,
         member_count: counts.member_count,
         active_worker_count: counts.active_worker_count,
@@ -251,9 +256,22 @@ fn team_detail_view(team: &Team) -> TeamDetailView {
         cwd: team.cwd.clone(),
         status: team.status.clone(),
         lead_member_id: team.lead_member_id.clone(),
+        leader_client: team.leader_client,
+        leader_pid: team.leader_pid,
+        leader_session_id: team.leader_session_id.clone(),
+        leader_binding_generation: team.leader_binding_generation,
+        runtime_state: team_runtime_state(team).into(),
         owner_cc_pid: team.owner_cc_pid,
         created_at: Some(team.created_at),
         updated_at: Some(team.updated_at),
+    }
+}
+
+fn team_runtime_state(team: &Team) -> &'static str {
+    match team.status {
+        TeamStatus::Archived => "dormant",
+        TeamStatus::Active if team.leader_pid.is_some() => "running",
+        TeamStatus::Active => "dormant",
     }
 }
 
@@ -533,13 +551,23 @@ fn execution_session_state_label(
         return "not_spawned".into();
     }
     // Cross-reference the disk session_state with the runtime sidecar so
-    // workers killed externally show up as `dead` in the web UI without
+    // workers killed externally show up as `crashed` in the web UI without
     // needing a `worker_list` MCP roundtrip. The sidecar is the same
     // source of truth used by the `worker_list` tool.
     if let Some((team_id, store)) = runtime_lookup {
         if let Ok(Some(state)) = store.state_for(team_id, &member.profile.name) {
+            if matches!(
+                state.as_str(),
+                crate::team_mode::runtime_workers::STATE_DORMANT
+                    | crate::team_mode::runtime_workers::STATE_CRASHED
+                    | crate::team_mode::runtime_workers::STATE_NEEDS_ATTENTION
+                    | crate::team_mode::runtime_workers::STATE_STOPPED
+                    | crate::team_mode::runtime_workers::STATE_FAILED
+            ) {
+                return state;
+            }
             if state == crate::team_mode::runtime_workers::STATE_DEAD {
-                return crate::team_mode::runtime_workers::STATE_DEAD.into();
+                return crate::team_mode::runtime_workers::STATE_CRASHED.into();
             }
         }
     }

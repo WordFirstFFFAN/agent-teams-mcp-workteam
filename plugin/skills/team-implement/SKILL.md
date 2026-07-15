@@ -6,6 +6,11 @@ Run a multi-phase implementation. Claude teammates do design/finalize, Codex/Gem
 
 **Task**: $ARGUMENTS (if unclear, ask for details)
 
+> This skill describes a temporary Claude-native implementation team. For an
+> existing durable Team Mode team, keep its global `teamId`, Leader session,
+> and Worker backend sessions; delegate with `mcp__team-mode__send_message` and
+> recover only with exact `worker_add(on_existing="reuse")`.
+
 ## Architecture
 
 ```

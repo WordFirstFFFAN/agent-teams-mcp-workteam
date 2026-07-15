@@ -8,18 +8,18 @@
 ## 特殊角色：Team-Lead（主对话）
 
 - **Name**：`team-lead`
-- **实例化**：不作为 worker spawn，就是主对话本身（你）
+- **实例化**：不作为 worker spawn，就是主对话本身（Claude Code 或 Codex）；Leader 是位置，不绑定客户端
 - **核心职责**：
   - 与用户对齐 scope、优先级、权衡
   - 任务拆解（明确输入、输出、依赖、验收标准）
-  - 维护项目全局文件：主 `task_plan.md`、`decisions.md`、项目 `CLAUDE.md`
+  - 维护项目全局文件：主 `task_plan.md`、`decisions.md`、项目 `CLAUDE.md` 与 `AGENTS.md`（两者字节一致）
   - 执行 phase gate：research → dev → review → e2e → cleanup
   - 拥有团队运行规则，决策一个工作流改进是：
     - 仅项目本地文档，还是
     - 应回写到 `agent-teams-mcp-setup` 的可持久模板
   - 决策团队重建时机；优先 phase 边界，避免中途重建
 
-team-lead 是团队的 **控制平面**，不只是分发器。
+team-lead 是团队的 **控制平面**，不只是分发器。持久身份由 `leaderClient + leaderSessionId + bindingGeneration` 组成；PID 只是一段 live lease。
 
 ### Taste Feedback Loop
 

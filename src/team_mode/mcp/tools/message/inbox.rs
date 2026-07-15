@@ -28,7 +28,7 @@ impl TeamModeToolset {
                 !matches!(item.status, crate::team_mode::domain::InboxStatus::Acked)
             })
             .collect();
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
         items.truncate(limit);
 
         let mut messages_out: Vec<Value> = Vec::with_capacity(items.len());

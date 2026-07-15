@@ -44,8 +44,7 @@ pub fn serve_daemon(base_dir: PathBuf, project_root: PathBuf, token: String) -> 
         project_root: project_root.clone(),
     };
     write_info(&base_dir, &info)?;
-    let marked_dead =
-        RuntimeWorkerStore::new(base_dir.clone()).mark_daemon_restart_dead(info.pid)?;
+    let marked_dead = RuntimeWorkerStore::new(base_dir.clone()).mark_service_restart_dormant()?;
 
     tracing::info!(
         pid = info.pid,
@@ -268,7 +267,7 @@ fn run_lead_watchdog(team_store: TeamStore, toolset: Arc<TeamModeToolset>) {
         let mut any_lead_alive = false;
         let mut any_unbound = false;
         for team in &teams {
-            match team.owner_cc_pid {
+            match team.leader_pid {
                 Some(pid) => {
                     if sys.process(Pid::from_u32(pid)).is_some() {
                         any_lead_alive = true;

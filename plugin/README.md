@@ -2,6 +2,14 @@
 
 Multi-agent team orchestration for Claude Code. Spawn Claude + Codex + Gemini agents using slash commands.
 
+> Compatibility note: this plugin documents the older Claude-native/CLI task
+> orchestration surface. The repository's current persistent Team Mode is led
+> by either Claude Code or Codex and uses the global `team_mode_service`, fixed
+> port 8786, global `teamId`, durable sessions, and MCP tools documented in the
+> root README. Plugin skills must not be used to delete or replace an existing
+> durable Team Mode team unless the user explicitly requests a temporary native
+> team workflow.
+
 ## Prerequisites
 
 - [Claude Code](https://claude.com/claude-code) (latest version)

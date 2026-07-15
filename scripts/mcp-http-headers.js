@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
 
@@ -19,7 +20,7 @@ function projectRoot() {
     path.resolve(__dirname, '..', '..'),
   ];
   for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, '.agent-teams', 'runtime', 'http-mcp.json'))) {
+    if (fs.existsSync(path.join(candidate, '.agent-teams'))) {
       return candidate;
     }
   }
@@ -27,7 +28,8 @@ function projectRoot() {
 }
 
 function runtimeInfoPath() {
-  return path.join(projectRoot(), '.agent-teams', 'runtime', 'http-mcp.json');
+  const home = process.env.TEAM_MODE_HOME || path.join(os.homedir(), '.team-mode');
+  return path.join(home, 'runtime', 'http-mcp.json');
 }
 
 function snapshotProcessTree() {
@@ -102,14 +104,18 @@ function ownerCcPidFromTree(tree, startPid) {
 function main() {
   const root = projectRoot();
   const info = JSON.parse(fs.readFileSync(runtimeInfoPath(), 'utf8'));
-  const tokenFile = path.resolve(root, info.token_file || info.tokenFile);
+  const tokenFile = path.resolve(info.token_file || info.tokenFile);
   const token = fs.readFileSync(tokenFile, 'utf8').trim();
   const headers = {
     Authorization: `Bearer ${token}`,
     'X-Team-Mode-Project-Root': root,
+    'X-Team-Mode-Leader-Client': process.env.TEAM_MODE_LEADER_CLIENT || 'claude',
   };
   const owner = ownerCcPid();
-  if (owner) headers['X-Team-Mode-Owner-CC-Pid'] = owner;
+  if (owner) {
+    headers['X-Team-Mode-Leader-Pid'] = owner;
+    headers['X-Team-Mode-Owner-CC-Pid'] = owner;
+  }
   process.stdout.write(JSON.stringify(headers));
 }
 

@@ -326,8 +326,11 @@ fn worker_after_cursor(
 fn lifecycle_event(state: &str) -> &'static str {
     match state {
         crate::team_mode::runtime_workers::STATE_DEAD
+        | crate::team_mode::runtime_workers::STATE_CRASHED
         | crate::team_mode::runtime_workers::STATE_FAILED
-        | crate::team_mode::runtime_workers::STATE_STOPPED => "dead",
+        | crate::team_mode::runtime_workers::STATE_NEEDS_ATTENTION => "crashed",
+        crate::team_mode::runtime_workers::STATE_DORMANT => "dormant",
+        crate::team_mode::runtime_workers::STATE_STOPPED => "stopped",
         crate::team_mode::runtime_workers::STATE_RUNNING => "alive",
         _ => "spawn",
     }

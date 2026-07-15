@@ -1,101 +1,104 @@
-# agent-teams-v2 Documentation Book
+# agent-teams-v2 Current Documentation Index
 
-> BOOK_INDEX. custodian 维护。根 `architecture.md`、`api-contracts.md`、`invariants.md` 仍是当前权威文件。
+> BOOK_INDEX. Updated 2026-07-15 for the durable global Team Mode runtime.
+> This index lists files that actually exist in the repository.
 
-## Preface
+## Read First
 
-这本书整理 agent-teams-mcp 的产品叙事、当前系统、运行手册、Web UI、设计历史、团队工作流和遗留研究。它位于 `.plans/agent-teams-v2/docs/`，面向 team-mode worker、reviewer、maintainer 和需要恢复上下文的 lead。
+AI agents changing Team Mode read in this order:
 
-归档 scratch 文件刻意不进入正文目录：`.plans/agent-teams-v2/archive/docs-scratch/` 与 `.plans/agent-teams-v2/archive/docs-extra-scratch/` 只保留原始备忘。
+1. Root `AGENTS.md` or `CLAUDE.md` (the files must be byte-identical).
+2. `architecture.md` for topology, identity, lifecycle, and operations.
+3. `api-contracts.md` for endpoints, headers, tools, and failure contracts.
+4. `invariants.md` before implementation or review.
+5. `../decisions.md` for decision history, especially ADR-031 through ADR-033.
 
-## Reader Personas
+If an older plan, prompt, comment, or ADR conflicts with these current files,
+the current files and ADR-033 win.
 
-- Developer：先看当前架构、API contracts、Web UI 和 invariants，再按需看 refactor history。
-- Operator：先看 deployment、usage tips、notification behavior、daemon lifecycle 和 troubleshooting。
-- Agent worker：先看当前系统 reference、team workflow、invariants 和任务相关章节 README。
-- Project reviewer：先看 invariants、API contracts、architecture，再看 design decisions 和相关 refactor history。
+## Current Files
 
-## Recommended Reading Paths
+| File | Purpose | Authority |
+|---|---|---|
+| `architecture.md` | Global coordinator, registry, Leader identity, Worker lifecycle, Web/operations, UTF-8 | Current architecture |
+| `api-contracts.md` | HTTP/MCP endpoints, identity headers, nine tools, install and crash contracts | Current external behavior |
+| `invariants.md` | Non-negotiable runtime, identity, recovery, safety, and documentation rules | Review/implementation gate |
+| `../task_plan.md` | Current milestone plus retained historical task log | Project status/navigation |
+| `../decisions.md` | ADR index and full decision records | Decision history |
 
-- New reader：`01-orientation/README.md` -> `02-current-system/README.md` -> `03-operations/README.md`。
-- Implementer：`02-current-system/README.md` -> `04-web-ui/README.md` -> `05-design-history/refactor/2026-04/`。
-- Operations：`03-operations/README.md` -> `02-current-system/push-notifications.md` -> `02-current-system/worker-detach-refactor.md` -> `05-design-history/README.md`。
-- Governance：`06-team-workflow/README.md` -> root `AGENTS.md` / `CLAUDE.md` -> `05-design-history/README.md`。
+## Current Runtime Snapshot
 
-## Full TOC
+- Leader: Claude Code or Codex; the role has identical authority in both clients.
+- Coordinator: one signed `team_mode_service`, one fixed configured listener,
+  default `127.0.0.1:8786`.
+- Relay: `team_mode_service relay` is a thin stdio adapter and may exist once per
+  client/Worker; it owns no port or durable state.
+- Team identity: globally unique `teamId`; project path is discovery/create
+  context only. `projectId` is not identity.
+- Leader identity: `leaderClient + leaderSessionId +
+  leaderBindingGeneration`; PID is a live lease.
+- Worker recovery: service restart produces `dormant`; Claude/Codex reuse must
+  resume the exact saved backend session. Failure is `needs_attention`.
+- Crash handling: one durable event/Leader notification per Worker `runId`, no
+  automatic restart.
+- Web: `/teams/{teamId}` on the same 8786 listener as MCP/health/SSE.
+- Windows Codex: managed UTF-8 environment plus optional `utf8-exec` command
+  guard. Apparent mojibake is re-read explicitly before source modification.
 
-```text
-.plans/agent-teams-v2/docs/
-  index.md
-  architecture.md
-  api-contracts.md
-  invariants.md
-  01-orientation/
-    README.md
-    article.md
-    article-zh.md
-    why-agent-teams-over-native-claude-teams.md
-  02-current-system/
-    README.md
-    mcp-tools-reference.md
-    push-notifications.md
-    worker-detach-refactor.md
-  03-operations/
-    README.md
-    global-install.md
-    open-source-deployment.md
-    usage-tips.md
-    mcp-setup-pitfalls.md
-  04-web-ui/
-    README.md
-    team-mode-web-guide.md
-    history/web-frontend-plan.md
-  05-design-history/
-    README.md
-    design-decisions.md
-    hook-push-design.md
-    architecture-background-2026-04.md
-    legacy/team-mode-mcp-final.md
-    refactor/2026-04/group1-refactor-v1-change-summary-2026-04-28.md
-    refactor/2026-04/refactor-plan-2026-04-28.md
-    refactor/2026-04/refactor-status-2026-04-29.md
-  06-team-workflow/
-    README.md
-    team-collaboration-retrospective-2026-04-28.md
-    internal-guides/plugin-design-insights.md
-    internal-guides/team-role-behavior-guidelines.md
-  07-research-audits/
-    README.md
-    claude-code-agent-teams-reverse-engineering.md
-    audits/legacy-v0.1.0/AUDIT_REPORT.md
-    audits/legacy-v0.1.0/CODE_REVIEW.md
-```
+## Active Decision Map
 
-## Authority Rules
+- ADR-020/021: durable HTTP service and blocking dispatch boundary.
+- ADR-022/024/025: durable lead-pending queue, Web events, and safe migration.
+- ADR-026/027/028/029: global installation, relay discovery, caller PID
+  reference point, and hook base URL.
+- ADR-031: one async-wake long-poll hook per Leader process.
+- ADR-032: client-neutral Leader and Codex UTF-8 boundary.
+- ADR-033: global `teamId`, fixed-port singleton, durable Leader session, exact
+  Worker resume, idempotent crash notification, and safe legacy reconciliation.
 
-- Root `architecture.md`、`api-contracts.md`、`invariants.md` beat historical docs for current behavior.
-- Chapter 2 current-system docs beat Chapter 5 historical/refactor docs when behavior appears to conflict.
-- Root `AGENTS.md` and `CLAUDE.md` beat Chapter 6 governance proposals for runtime protocol.
-- `.plans/agent-teams-v2/decisions.md` remains the active execution ADR log; latest current entry is ADR-030, with ADR-020/021/022 defining the HTTP service + asyncRewake control plane, ADR-024 covering Web events/diagnostics per-team pending adaptation, ADR-025 hardening reviewer-blocked PID/migration failure modes, ADR-026 covering cargo-install global project initialization, ADR-027 covering the v3 global MCP lazy-spawn / install-global architecture, ADR-028 fixing `/lead-pending/my-teams` so the service trusts the caller-supplied CC PID instead of re-walking past it, ADR-029 fixing the hook URL bug where `runtime.url`'s `/mcp` suffix made `fetch_my_teams` 404, and ADR-030 covering caller project_root isolation + archive/delete/watchdog semantics.
-- HARD integration backlog is explicit: `hook-push-design.md`、`mcp-setup-pitfalls.md`、`architecture-background-2026-04.md` are moved but not merged in this batch.
+ADR-023 (PID rebind) and ADR-030 (project-root ownership) are historical and
+superseded by ADR-033 for session-aware teams. Their compatibility parsing and
+discovery context remain, but new code must not restore PID/project ownership.
+
+## Design And Execution History
+
+These files explain why the current model exists. They are not current runtime
+instructions:
+
+- `../../../docs/superpowers/specs/2026-07-13-client-neutral-leader-and-codex-utf8-design.md`
+- `../../../docs/superpowers/specs/2026-07-14-durable-team-global-singleton-design.md`
+- `../../../docs/superpowers/plans/2026-07-14-durable-team-global-singleton-plan.md`
+- `../backend-dev/task-v3.1-project-isolation/` (pre-ADR-033 implementation history)
+
+## Agent Prompt Sources
+
+- Root runtime rules: `../../../AGENTS.md` and `../../../CLAUDE.md`.
+- Team setup generator: `../../../.claude/skills/agent-teams-mcp-setup/SKILL.md`.
+- Worker prompt/reference sources:
+  `../../../.claude/skills/agent-teams-mcp-setup/references/`.
+- Runtime Worker protocol injection: `../../../src/team_mode/mcp/tools/worker.rs`.
+- Codex UTF-8 invariant injection: `../../../src/backend/codex.rs`.
+
+Any change to Leader authority, identity, ports, recovery, hooks, messaging, or
+Worker lifecycle updates the relevant current docs and Agent prompt sources in
+the same task.
 
 ## Terminology
 
-- Lead：主 Claude Code 会话，拥有用户对齐、scope 控制和派单权。
-- Worker：由 team-mode service（ADR-020 默认）或旧 daemon 管理的 codex / 其他 adapter 子进程。
-- HTTP MCP service（ADR-020 默认）：`team_mode_service.exe` 长驻本地 HTTP server（127.0.0.1:8786），处理 MCP / lead-pending / web 等请求；bearer token 在 `.agent-teams/runtime/http-mcp.token`。
-- MCP relay（legacy / fallback only）：旧 thin stdio 进程 `team_mode_mcp.exe`；ADR-020 退役为 rollback 路径。
-- Daemon（legacy / fallback only）：旧项目级长驻 `team_mode_daemon`；ADR-020 后由 HTTP service 取代为默认。
-- Stop hook async-wake（ADR-022 默认）：worker reply 唤醒 lead 的机制；`asyncRewake: true` + per-team `<base>/<team>/lead_pending.jsonl` + atomic `fs.renameSync` drain 防双注入。
-- Doc-Code Sync：改架构或 API 的任务必须同步更新对应 docs。
+- **Leader**: durable Claude/Codex session holding the team binding.
+- **Worker**: managed backend profile plus a current runtime `runId`.
+- **Coordinator**: the only `team_mode_service` process owning the listener and
+  global runtime lock.
+- **Relay**: short-lived/per-client stdio adapter to the coordinator.
+- **Registry**: `~/.team-mode/registry/teams.json`, mapping global team IDs to
+  authoritative team data directories.
+- **Legacy daemon**: old project-level `team_mode_daemon`; migration/rollback
+  only and never the default runtime.
 
-## Active ADR snapshot（runtime defaults）
+## Maintenance Gates
 
-ADR-019/020/021/022/023/024/025/026/027/028/029/030 是当前 runtime 默认；旧 stdio relay + daemon 路径仍可作 rollback 但不是默认。完整 ADR 列表见 `.plans/agent-teams-v2/decisions.md`（researcher H 任务在加分类 index）。
-
-## Maintenance Notes
-
-- 新增章节文件时，同时更新对应 chapter `README.md` 和本 `index.md` TOC。
-- 当前系统事实变更时，优先更新根 `architecture.md`、`api-contracts.md` 或 `invariants.md`。
-- 历史、研究、复盘文档不能静默覆盖 runtime instructions；需要成为规则时同步修改 `AGENTS.md` 和 `CLAUDE.md`。
-- 迁移或重命名文档后必须做 old-path grep、GR-6 byte-equal 检查和项目 CI gate。
+- Update this index when current files or prompt sources move.
+- Keep `AGENTS.md` and `CLAUDE.md` byte-identical.
+- Run old-rule scans for Claude-only Leader, Web 8787, project/PID ownership,
+  and fresh-memory recovery after architecture changes.
+- Run `python scripts/run_ci.py`, the Web smoke suite, and `git diff --check`.

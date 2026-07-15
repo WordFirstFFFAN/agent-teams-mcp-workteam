@@ -158,6 +158,9 @@ impl ClaudeCodeBackend {
         cmd.arg("--input-format").arg("stream-json");
         cmd.arg("--output-format").arg("stream-json");
         cmd.arg("--verbose");
+        if let Some(session_id) = config.env.get("TEAM_MODE_RESUME_SESSION_ID") {
+            cmd.arg("--resume").arg(session_id);
+        }
 
         // System prompt via CLI flag avoids consuming a user turn.
         if !config.prompt.is_empty() {

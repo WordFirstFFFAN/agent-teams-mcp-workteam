@@ -1,10 +1,15 @@
-// BUG-7 fix: a single web port may serve multiple projects (one per CC).
-// The team_create response embeds the owning project_root in the URL as
-// ?project=<urlencoded>. Read it once on page load and propagate it on
-// every API request so the server's multi-project router can pick the
-// right `.agent-teams/` data dir. Without this, all fetches go to the
-// startup-time default project and a CC in another project sees empty
-// data.
+// The canonical URL binds the page to a durable teamId. Project paths are
+// accepted only for one-release legacy migration and are never the primary
+// routing identity.
+function readWebTeamId() {
+  try {
+    const match = String(globalThis.location?.pathname || "").match(/^\/teams\/([^/]+)\/?$/);
+    return match ? decodeURIComponent(match[1]) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function readWebProjectRoot() {
   try {
     const params = new URLSearchParams(globalThis.location?.search || "");
@@ -15,9 +20,15 @@ function readWebProjectRoot() {
   }
 }
 
+const WEB_TEAM_ID = readWebTeamId();
 const WEB_PROJECT_ROOT = readWebProjectRoot();
 
 function withProjectQuery(path) {
+  if (WEB_TEAM_ID) {
+    const encodedTeam = encodeURIComponent(WEB_TEAM_ID);
+    const separator = path.includes("?") ? "&" : "?";
+    return `${path}${separator}teamId=${encodedTeam}`;
+  }
   if (!WEB_PROJECT_ROOT) {
     return path;
   }
@@ -69,5 +80,6 @@ Object.assign(globalThis, {
   // URLs with the same project query — fetch() goes through api()/apiPost()
   // already, but EventSource doesn't share that wrapper.
   withProjectQuery,
+  WEB_TEAM_ID,
   WEB_PROJECT_ROOT,
 });

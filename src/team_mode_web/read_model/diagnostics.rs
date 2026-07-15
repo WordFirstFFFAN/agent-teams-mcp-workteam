@@ -16,7 +16,7 @@ pub fn read_diagnostics(
     let lead_session = read_lead_session_diagnostics(
         &project_root,
         &base_dir,
-        team.owner_cc_pid,
+        team.leader_pid,
         state.session_home(),
     );
 

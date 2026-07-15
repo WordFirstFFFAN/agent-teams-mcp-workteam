@@ -9,6 +9,7 @@ const APP_SCRIPT_ORDER = [
   "app-api.js",
   "app-utils.js",
   "app-diagnostics.js",
+  "app-recipients.js",
   "app-render.js",
   "app-conversation.js",
   "app-dashboard-render.js",
@@ -82,7 +83,8 @@ class FakeElement {
     this.hidden = false;
     this.className = "";
     this.textContent = "";
-    this.value = "";
+    this._value = "";
+    this.options = [];
     this.title = "";
     this.dataset = {};
     this.disabled = false;
@@ -124,6 +126,11 @@ class FakeElement {
 
   set innerHTML(value) {
     this._innerHTML = String(value);
+    if (this.id === "composerMention") {
+      this.options = Array.from(this._innerHTML.matchAll(/<option value="([^"]*)">[\s\S]*?<\/option>/g)).map(
+        (match) => ({ value: match[1], selected: false }),
+      );
+    }
     this.ownerDocument.registerIdsFromMarkup(this._innerHTML);
     if (this._innerHTML.includes('class="detail-card"')) {
       this._firstDetailCard = new FakeElement(null, this.ownerDocument);
@@ -157,6 +164,38 @@ class FakeElement {
     });
   }
 
+  get value() {
+    if (this.id === "composerMention") {
+      return this.options.find((option) => option.selected)?.value || this._value;
+    }
+    return this._value;
+  }
+
+  set value(value) {
+    this._value = String(value ?? "");
+    if (this.id === "composerMention" && this.options.length) {
+      for (const option of this.options) {
+        option.selected = option.value === this._value;
+      }
+    }
+  }
+
+  get selectedOptions() {
+    return this.options.filter((option) => option.selected);
+  }
+
+  set selectedOptions(options) {
+    const selected = new Set(Array.from(options || []).map((option) => option.value));
+    for (const option of this.options) {
+      option.selected = selected.has(option.value);
+    }
+    this._value = this.options.find((option) => option.selected)?.value || "";
+  }
+
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+
   querySelector(selector) {
     if (selector === ".detail-card") {
       return this._firstDetailCard;
@@ -172,6 +211,9 @@ class FakeElement {
 class FakeDocument {
   constructor() {
     this.elements = new Map();
+    this.activeElement = null;
+    this.memberButtonMarkup = null;
+    this.memberButtons = [];
     this.documentElement = { lang: "zh-CN" };
     for (const id of FIXED_ELEMENT_IDS) {
       this.ensureElement(id);
@@ -198,8 +240,30 @@ class FakeDocument {
     return null;
   }
 
-  querySelectorAll() {
-    return [];
+  querySelectorAll(selector) {
+    if (selector !== "[data-member]") {
+      return [];
+    }
+
+    const markup = this.getElementById("memberList").innerHTML;
+    if (markup === this.memberButtonMarkup) {
+      return this.memberButtons;
+    }
+
+    this.memberButtonMarkup = markup;
+    this.memberButtons = Array.from(markup.matchAll(/<button\b([^>]*\bdata-member="[^"]+"[^>]*)>/g)).map(
+      (match) => {
+        const button = new FakeElement(null, this);
+        for (const attribute of match[1].matchAll(/([\w-]+)="([^"]*)"/g)) {
+          button.setAttribute(attribute[1], attribute[2]);
+          if (attribute[1] === "class") {
+            button.className = attribute[2];
+          }
+        }
+        return button;
+      },
+    );
+    return this.memberButtons;
   }
 
   createElement() {
@@ -614,18 +678,33 @@ function createFakeEventSourceHarness() {
   return { FakeEventSource, instances };
 }
 
-function createHarness({ hash = "", search = "", fetchImpl } = {}) {
+function createHarness({ hash = "", search = "", fetchImpl, localStorageValues = {} } = {}) {
   const document = new FakeDocument();
   const windowListeners = new Map();
   const location = { hash, search };
+  const storage = new Map(Object.entries(localStorageValues));
+  const localStorage = {
+    getItem(key) {
+      return storage.has(key) ? storage.get(key) : null;
+    },
+    setItem(key, value) {
+      storage.set(key, String(value));
+    },
+  };
 
   const context = vm.createContext({
     console,
     document,
+    localStorage,
     window: {
       location,
       addEventListener(type, handler) {
         windowListeners.set(type, handler);
+      },
+      removeEventListener(type, handler) {
+        if (windowListeners.get(type) === handler) {
+          windowListeners.delete(type);
+        }
       },
       setInterval() {
         return 1;
@@ -649,6 +728,14 @@ function createHarness({ hash = "", search = "", fetchImpl } = {}) {
     document,
     location,
     context,
+    localStorage,
+    async dispatchWindow(type, event = {}) {
+      const handler = windowListeners.get(type);
+      if (!handler) {
+        return;
+      }
+      await handler({ preventDefault() {}, ...event });
+    },
     async start() {
       const handler = windowListeners.get("DOMContentLoaded");
       assert.ok(handler, "DOMContentLoaded handler should be registered");

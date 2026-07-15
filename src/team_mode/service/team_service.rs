@@ -4,7 +4,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::team_mode::domain::{Team, TeamStatus};
+use crate::team_mode::domain::{LeaderClient, Team, TeamStatus};
 use crate::team_mode::storage::{TeamDeleteMode, TeamStore};
 use crate::util::validate_name;
 
@@ -15,9 +15,8 @@ pub struct CreateTeamRequest {
     pub description: Option<String>,
     pub cwd: Option<String>,
     pub lead_member_id: Option<String>,
-    /// PID of the Claude Code process that owns this team. The MCP dispatch
-    /// layer resolves it via the shared ancestor-walk helper so push routing
-    /// can later filter messages to the correct CC client.
+    /// Deprecated request name retained for source compatibility. It carries
+    /// the normalized leader PID for Claude and Codex callers.
     pub owner_cc_pid: Option<u32>,
     pub overwrite: bool,
 }
@@ -26,6 +25,7 @@ pub struct CreateTeamRequest {
 pub struct CreateTeamOutcome {
     pub team: Team,
     pub revived: bool,
+    pub leader_reconnected: bool,
     pub restored_from: Option<PathBuf>,
     pub discarded_teams: Vec<String>,
 }
@@ -51,7 +51,17 @@ impl TeamService {
     }
 
     pub fn create_with_outcome(&self, request: CreateTeamRequest) -> Result<CreateTeamOutcome> {
-        self.create_with_outcome_impl(request, None::<fn()>)
+        let client = legacy_request_client(&request);
+        self.create_with_leader_outcome(request, client, None)
+    }
+
+    pub fn create_with_leader_outcome(
+        &self,
+        request: CreateTeamRequest,
+        leader_client: LeaderClient,
+        leader_session_id: Option<String>,
+    ) -> Result<CreateTeamOutcome> {
+        self.create_with_outcome_impl(request, leader_client, leader_session_id, None::<fn()>)
     }
 
     #[cfg(test)]
@@ -63,12 +73,15 @@ impl TeamService {
     where
         F: FnOnce(),
     {
-        self.create_with_outcome_impl(request, Some(overwrite_hook))
+        let client = legacy_request_client(&request);
+        self.create_with_outcome_impl(request, client, None, Some(overwrite_hook))
     }
 
     fn create_with_outcome_impl<F>(
         &self,
         request: CreateTeamRequest,
+        leader_client: LeaderClient,
+        leader_session_id: Option<String>,
         overwrite_hook: Option<F>,
     ) -> Result<CreateTeamOutcome>
     where
@@ -93,6 +106,7 @@ impl TeamService {
             let request_cwd = request.cwd.clone();
             let request_lead_member_id = request.lead_member_id.clone();
             let request_owner_cc_pid = request.owner_cc_pid;
+            let request_leader_session_id = leader_session_id.clone();
             return self.team_store.with_teams_lock(|store| {
                 let existing = store.list_unlocked()?;
                 let mut discarded_teams = Vec::new();
@@ -113,6 +127,9 @@ impl TeamService {
                     },
                 };
                 let now = Utc::now();
+                let leader_binding_generation = u64::from(
+                    request_leader_session_id.is_some() || request_owner_cc_pid.is_some(),
+                );
                 let team = Team {
                     id: team_id,
                     name: request_name,
@@ -120,6 +137,10 @@ impl TeamService {
                     cwd: request_cwd,
                     status: TeamStatus::Active,
                     lead_member_id: request_lead_member_id,
+                    leader_client,
+                    leader_pid: request_owner_cc_pid,
+                    leader_session_id: request_leader_session_id,
+                    leader_binding_generation,
                     owner_cc_pid: request_owner_cc_pid,
                     created_at: now,
                     updated_at: now,
@@ -128,6 +149,7 @@ impl TeamService {
                 Ok(CreateTeamOutcome {
                     team,
                     revived: false,
+                    leader_reconnected: false,
                     restored_from: None,
                     discarded_teams,
                 })
@@ -143,20 +165,40 @@ impl TeamService {
         if let Some(team) = same_name {
             let id_matches = request_id.map(|id| id == team.id).unwrap_or(true);
             if id_matches && team.status == TeamStatus::Active {
-                let team = self.rebind_existing_active_team(team.clone(), request.owner_cc_pid)?;
+                let same_session_reconnect = team
+                    .same_leader_session(leader_client, leader_session_id.as_deref())
+                    && team.leader_pid != request.owner_cc_pid;
+                let legacy_session_upgrade = team.leader_session_id.is_none()
+                    && leader_session_id.is_some()
+                    && team.leader_client == leader_client
+                    && team.leader_pid == request.owner_cc_pid;
+                let leader_reconnected = same_session_reconnect || legacy_session_upgrade;
+                let team = self.rebind_existing_active_team(
+                    team.clone(),
+                    leader_client,
+                    request.owner_cc_pid,
+                    leader_session_id.clone(),
+                )?;
                 return Ok(CreateTeamOutcome {
                     team,
                     revived: false,
+                    leader_reconnected,
                     restored_from: None,
                     discarded_teams,
                 });
             }
             if id_matches && team.status == TeamStatus::Archived {
-                let team = self.revive_archived_team(team.clone(), &request)?;
+                let team = self.revive_archived_team(
+                    team.clone(),
+                    &request,
+                    leader_client,
+                    leader_session_id.clone(),
+                )?;
                 let restored_from = self.team_store.team_dir(&team.id);
                 return Ok(CreateTeamOutcome {
                     team,
                     revived: true,
+                    leader_reconnected: false,
                     restored_from: Some(restored_from),
                     discarded_teams,
                 });
@@ -193,7 +235,7 @@ impl TeamService {
             if let Some(existing_team) = existing.iter().find(|t| {
                 t.status == TeamStatus::Active
                     && t.name != request.name
-                    && t.owner_cc_pid == Some(owner_pid)
+                    && t.leader_pid == Some(owner_pid)
             }) {
                 return Err(Error::Other(format!(
                     "your CC (pid={}) already owns active team '{}' in this project. \
@@ -216,6 +258,8 @@ impl TeamService {
         };
 
         let now = Utc::now();
+        let leader_binding_generation =
+            u64::from(leader_session_id.is_some() || request.owner_cc_pid.is_some());
         let team = Team {
             id: team_id,
             name: request.name,
@@ -223,6 +267,10 @@ impl TeamService {
             cwd: request.cwd,
             status: TeamStatus::Active,
             lead_member_id: request.lead_member_id,
+            leader_client,
+            leader_pid: request.owner_cc_pid,
+            leader_session_id,
+            leader_binding_generation,
             owner_cc_pid: request.owner_cc_pid,
             created_at: now,
             updated_at: now,
@@ -232,6 +280,7 @@ impl TeamService {
         Ok(CreateTeamOutcome {
             team,
             revived: false,
+            leader_reconnected: false,
             restored_from: None,
             discarded_teams,
         })
@@ -240,16 +289,34 @@ impl TeamService {
     fn rebind_existing_active_team(
         &self,
         mut team: Team,
-        owner_cc_pid: Option<u32>,
+        leader_client: LeaderClient,
+        leader_pid: Option<u32>,
+        leader_session_id: Option<String>,
     ) -> Result<Team> {
-        let Some(owner_cc_pid) = owner_cc_pid else {
+        let Some(leader_pid) = leader_pid else {
             return Ok(team);
         };
-        if team.owner_cc_pid == Some(owner_cc_pid) {
+        let same_session = team.same_leader_session(leader_client, leader_session_id.as_deref());
+        let legacy_pid_match = team.leader_session_id.is_none()
+            && team.leader_client == leader_client
+            && team.leader_pid == Some(leader_pid);
+        if same_session || legacy_pid_match {
+            if team.leader_client != leader_client
+                || team.leader_session_id != leader_session_id
+                || team.leader_pid != Some(leader_pid)
+            {
+                if legacy_pid_match && leader_session_id.is_some() {
+                    team.leader_binding_generation =
+                        team.leader_binding_generation.saturating_add(1);
+                }
+                team.set_leader(leader_client, Some(leader_pid), leader_session_id);
+                team.updated_at = Utc::now();
+                self.team_store.save(&team)?;
+            }
             return Ok(team);
         }
-        if let Some(existing_owner) = team.owner_cc_pid {
-            if owner_pid_is_alive(existing_owner) {
+        if let Some(existing_owner) = team.leader_pid {
+            if leader_pid_is_alive(existing_owner, team.leader_client) {
                 return Err(Error::Other(format!(
                     "team '{}' is owned by another live lead PID {existing_owner}",
                     team.name
@@ -257,15 +324,77 @@ impl TeamService {
             }
         }
 
-        team.owner_cc_pid = Some(owner_cc_pid);
+        Err(Error::Other(format!(
+            "team '{}' is dormant and bound to a different leader session; use team_adopt with expected_generation={} to take control",
+            team.name, team.leader_binding_generation
+        )))
+    }
+
+    pub fn adopt(
+        &self,
+        team_id: &str,
+        expected_generation: u64,
+        leader_client: LeaderClient,
+        leader_pid: Option<u32>,
+        leader_session_id: Option<String>,
+    ) -> Result<Team> {
+        let Some(mut team) = self.team_store.get(team_id)? else {
+            return Err(Error::TeamNotFound {
+                name: team_id.to_string(),
+            });
+        };
+        if team.status != TeamStatus::Active {
+            return Err(Error::Other(format!(
+                "team '{}' is archived and cannot be adopted",
+                team.name
+            )));
+        }
+        if team.leader_binding_generation != expected_generation {
+            return Err(Error::Other(format!(
+                "team '{}' binding changed: expected generation {}, current generation {}",
+                team.name, expected_generation, team.leader_binding_generation
+            )));
+        }
+        if let Some(existing_pid) = team.leader_pid {
+            if existing_pid != leader_pid.unwrap_or_default()
+                && leader_pid_is_alive(existing_pid, team.leader_client)
+            {
+                return Err(Error::Other(format!(
+                    "team '{}' still has a live leader; adoption refused",
+                    team.name
+                )));
+            }
+        }
+        team.adopt_leader(leader_client, leader_pid, leader_session_id);
         team.updated_at = Utc::now();
         self.team_store.save(&team)?;
         Ok(team)
     }
 
-    fn revive_archived_team(&self, mut team: Team, request: &CreateTeamRequest) -> Result<Team> {
+    /// Detach a dead process without changing the durable leader session or
+    /// team lifecycle. Returns true when a matching lease was released.
+    pub fn detach_leader_process(&self, team_id: &str, leader_pid: u32) -> Result<bool> {
+        let Some(mut team) = self.team_store.get(team_id)? else {
+            return Ok(false);
+        };
+        if team.leader_pid != Some(leader_pid) {
+            return Ok(false);
+        }
+        team.detach_leader_process();
+        team.updated_at = Utc::now();
+        self.team_store.save(&team)?;
+        Ok(true)
+    }
+
+    fn revive_archived_team(
+        &self,
+        mut team: Team,
+        request: &CreateTeamRequest,
+        leader_client: LeaderClient,
+        leader_session_id: Option<String>,
+    ) -> Result<Team> {
         team.status = TeamStatus::Active;
-        team.owner_cc_pid = request.owner_cc_pid;
+        team.adopt_leader(leader_client, request.owner_cc_pid, leader_session_id);
         if let Some(description) = request.description.clone() {
             team.description = Some(description);
         }
@@ -333,12 +462,29 @@ impl TeamService {
     }
 }
 
-fn owner_pid_is_alive(pid: u32) -> bool {
+fn leader_pid_is_alive(pid: u32, client: LeaderClient) -> bool {
     use sysinfo::{Pid, ProcessesToUpdate, System};
 
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    sys.process(Pid::from_u32(pid)).is_some()
+    let Some(process) = sys.process(Pid::from_u32(pid)) else {
+        return false;
+    };
+    let name = process.name().to_string_lossy().to_ascii_lowercase();
+    let stem = name.trim_end_matches(".exe");
+    match client {
+        LeaderClient::Claude => matches!(stem, "claude" | "node"),
+        LeaderClient::Codex => matches!(stem, "codex" | "codex-cli"),
+        LeaderClient::Unknown => true,
+    }
+}
+
+fn legacy_request_client(request: &CreateTeamRequest) -> LeaderClient {
+    if request.owner_cc_pid.is_some() {
+        LeaderClient::Claude
+    } else {
+        LeaderClient::Unknown
+    }
 }
 
 impl TeamStatus {
@@ -401,34 +547,44 @@ mod tests {
     }
 
     #[test]
-    fn create_existing_active_team_rebinds_owner_without_same_owner_churn() {
+    fn create_existing_active_team_reconnects_same_session_without_churn() {
         let dir = tempdir().unwrap();
         let store = TeamStore::new(dir.path());
         let service = TeamService::new(store.clone());
 
         let first = service
-            .create(CreateTeamRequest {
-                id: Some("team-1".into()),
-                name: "Main".into(),
-                description: None,
-                cwd: None,
-                lead_member_id: Some("lead".into()),
-                owner_cc_pid: Some(111),
-                overwrite: false,
-            })
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("team-1".into()),
+                    name: "Main".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: Some("lead".into()),
+                    owner_cc_pid: Some(111),
+                    overwrite: false,
+                },
+                LeaderClient::Codex,
+                Some("session-1".into()),
+            )
             .unwrap();
+        let first = first.team;
 
         let same_owner = service
-            .create(CreateTeamRequest {
-                id: Some("team-1".into()),
-                name: "Main".into(),
-                description: None,
-                cwd: None,
-                lead_member_id: Some("lead".into()),
-                owner_cc_pid: Some(111),
-                overwrite: false,
-            })
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("team-1".into()),
+                    name: "Main".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: Some("lead".into()),
+                    owner_cc_pid: Some(111),
+                    overwrite: false,
+                },
+                LeaderClient::Codex,
+                Some("session-1".into()),
+            )
             .unwrap();
+        let same_owner = same_owner.team;
         assert_eq!(same_owner.owner_cc_pid, Some(111));
         assert_eq!(same_owner.created_at, first.created_at);
         assert_eq!(same_owner.updated_at, first.updated_at);
@@ -438,20 +594,73 @@ mod tests {
         store.save(&stale).unwrap();
 
         let rebound = service
-            .create(CreateTeamRequest {
-                id: Some("team-1".into()),
-                name: "Main".into(),
-                description: None,
-                cwd: None,
-                lead_member_id: Some("lead".into()),
-                owner_cc_pid: Some(222),
-                overwrite: false,
-            })
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("team-1".into()),
+                    name: "Main".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: Some("lead".into()),
+                    owner_cc_pid: Some(222),
+                    overwrite: false,
+                },
+                LeaderClient::Codex,
+                Some("session-1".into()),
+            )
             .unwrap();
+        let rebound = rebound.team;
 
         assert_eq!(rebound.owner_cc_pid, Some(222));
         assert_eq!(rebound.created_at, first.created_at);
         assert!(rebound.updated_at > stale.updated_at);
+    }
+
+    #[test]
+    fn legacy_pid_binding_upgrades_to_durable_session_as_reconnect() {
+        let dir = tempdir().unwrap();
+        let store = TeamStore::new(dir.path());
+        let service = TeamService::new(store.clone());
+        let now = Utc::now();
+        store
+            .save(&Team {
+                id: "legacy".into(),
+                name: "legacy".into(),
+                description: None,
+                cwd: None,
+                status: TeamStatus::Active,
+                lead_member_id: Some("lead".into()),
+                leader_client: LeaderClient::Codex,
+                leader_pid: Some(111),
+                leader_session_id: None,
+                leader_binding_generation: 0,
+                owner_cc_pid: Some(111),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let outcome = service
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("legacy".into()),
+                    name: "legacy".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: Some("lead".into()),
+                    owner_cc_pid: Some(111),
+                    overwrite: false,
+                },
+                LeaderClient::Codex,
+                Some("durable-session".into()),
+            )
+            .unwrap();
+
+        assert!(outcome.leader_reconnected);
+        assert_eq!(
+            outcome.team.leader_session_id.as_deref(),
+            Some("durable-session")
+        );
+        assert_eq!(outcome.team.leader_binding_generation, 1);
     }
 
     #[test]
@@ -460,15 +669,19 @@ mod tests {
         let service = TeamService::new(TeamStore::new(dir.path()));
 
         service
-            .create(CreateTeamRequest {
-                id: Some("team-1".into()),
-                name: "Main".into(),
-                description: None,
-                cwd: None,
-                lead_member_id: None,
-                owner_cc_pid: Some(std::process::id()),
-                overwrite: false,
-            })
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("team-1".into()),
+                    name: "Main".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: None,
+                    owner_cc_pid: Some(std::process::id()),
+                    overwrite: false,
+                },
+                LeaderClient::Unknown,
+                None,
+            )
             .unwrap();
 
         let err = service.create(CreateTeamRequest {
@@ -481,6 +694,87 @@ mod tests {
             overwrite: false,
         });
         assert!(matches!(&err, Err(Error::Other(msg)) if msg.contains("another live lead PID")));
+    }
+
+    #[test]
+    fn different_session_requires_generation_checked_adoption() {
+        let dir = tempdir().unwrap();
+        let service = TeamService::new(TeamStore::new(dir.path()));
+        let created = service
+            .create_with_leader_outcome(
+                CreateTeamRequest {
+                    id: Some("team-1".into()),
+                    name: "Main".into(),
+                    description: None,
+                    cwd: None,
+                    lead_member_id: Some("lead".into()),
+                    owner_cc_pid: Some(u32::MAX),
+                    overwrite: false,
+                },
+                LeaderClient::Codex,
+                Some("session-1".into()),
+            )
+            .unwrap()
+            .team;
+
+        let rejected = service.create_with_leader_outcome(
+            CreateTeamRequest {
+                id: Some("team-1".into()),
+                name: "Main".into(),
+                description: None,
+                cwd: None,
+                lead_member_id: Some("lead".into()),
+                owner_cc_pid: Some(42),
+                overwrite: false,
+            },
+            LeaderClient::Claude,
+            Some("session-2".into()),
+        );
+        assert!(rejected.unwrap_err().to_string().contains("team_adopt"));
+
+        let same_pid_different_session = service.create_with_leader_outcome(
+            CreateTeamRequest {
+                id: Some("team-1".into()),
+                name: "Main".into(),
+                description: None,
+                cwd: None,
+                lead_member_id: Some("lead".into()),
+                owner_cc_pid: Some(u32::MAX),
+                overwrite: false,
+            },
+            LeaderClient::Codex,
+            Some("session-2".into()),
+        );
+        assert!(
+            same_pid_different_session
+                .unwrap_err()
+                .to_string()
+                .contains("team_adopt")
+        );
+
+        let adopted = service
+            .adopt(
+                "team-1",
+                created.leader_binding_generation,
+                LeaderClient::Claude,
+                Some(42),
+                Some("session-2".into()),
+            )
+            .unwrap();
+        assert_eq!(adopted.leader_session_id.as_deref(), Some("session-2"));
+        assert_eq!(
+            adopted.leader_binding_generation,
+            created.leader_binding_generation + 1
+        );
+
+        let stale = service.adopt(
+            "team-1",
+            created.leader_binding_generation,
+            LeaderClient::Codex,
+            Some(99),
+            Some("session-3".into()),
+        );
+        assert!(stale.unwrap_err().to_string().contains("binding changed"));
     }
 
     #[test]
@@ -518,7 +812,10 @@ mod tests {
             Err(Error::Other(msg)) => msg,
             other => panic!("expected Error::Other, got {other:?}"),
         };
-        assert!(msg.contains("already owns active team 'Alpha'"), "got: {msg}");
+        assert!(
+            msg.contains("already owns active team 'Alpha'"),
+            "got: {msg}"
+        );
         assert!(msg.contains("424242"), "got: {msg}");
     }
 
@@ -589,6 +886,10 @@ mod tests {
             cwd: None,
             status: TeamStatus::Archived,
             lead_member_id: Some("lead".into()),
+            leader_client: LeaderClient::Claude,
+            leader_pid: Some(777),
+            leader_session_id: None,
+            leader_binding_generation: 1,
             owner_cc_pid: Some(777),
             created_at: Utc::now(),
             updated_at: Utc::now(),

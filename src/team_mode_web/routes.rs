@@ -22,6 +22,10 @@ const APP_DIAGNOSTICS_JS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/web/team-mode/app-diagnostics.js"
 ));
+const APP_RECIPIENTS_JS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/web/team-mode/app-recipients.js"
+));
 const APP_RENDER_JS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/web/team-mode/app-render.js"
@@ -52,6 +56,7 @@ const JS_ASSETS: &[(&str, &str)] = &[
     ("app-api.js", APP_API_JS),
     ("app-utils.js", APP_UTILS_JS),
     ("app-diagnostics.js", APP_DIAGNOSTICS_JS),
+    ("app-recipients.js", APP_RECIPIENTS_JS),
     ("app-render.js", APP_RENDER_JS),
     ("app-conversation.js", APP_CONVERSATION_JS),
     ("app-dashboard.js", APP_DASHBOARD_JS),
@@ -181,6 +186,7 @@ pub fn handle_request_with_body(
     let result = match segments.as_slice() {
         [] => return static_html_response(state),
         ["index.html"] => return static_html_response(state),
+        ["teams", _] => return static_html_response(state),
         ["styles.css"] => return static_css_response(state, "styles.css"),
         ["dashboard.css"] => return static_css_response(state, "dashboard.css"),
         ["healthz"] => return WebResponse::text(StatusCode::Ok, "ok"),

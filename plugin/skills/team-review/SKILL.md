@@ -6,6 +6,11 @@ Run a 5+1 agent code review. 4 background CLI tasks + 1 Claude reviewer (all par
 
 **Targets**: $ARGUMENTS (if empty, ask the user)
 
+> This skill describes temporary Claude-native review orchestration. If a
+> durable Team Mode team already exists, use its reviewer Worker or add one to
+> the same `teamId`; never replace the team, adopt it implicitly, change port,
+> or create fresh-memory Workers as a recovery shortcut.
+
 ## Architecture
 
 ```

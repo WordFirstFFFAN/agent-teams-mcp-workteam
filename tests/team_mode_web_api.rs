@@ -244,6 +244,7 @@ fn frontend_js_bundle(app: &agent_teams::team_mode_web::TeamModeWebApp) -> Strin
         "/app-api.js",
         "/app-utils.js",
         "/app-diagnostics.js",
+        "/app-recipients.js",
         "/app-render.js",
         "/app-conversation.js",
         "/app-dashboard.js",

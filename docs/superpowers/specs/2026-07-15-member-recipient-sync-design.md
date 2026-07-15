@@ -1,6 +1,6 @@
 # Member List And Composer Recipient Sync
 
-> Status: approved design
+> Status: implemented and verified
 > Date: 2026-07-15
 > Scope: Team Mode Web member list and message composer only
 
@@ -107,3 +107,16 @@ Add smoke coverage for:
 Run `node web/team-mode/app.smoke.test.mjs`, `git diff --check`, and the project
 CI before delivery.
 
+## Implementation Result
+
+- `web/team-mode/app-recipients.js` owns candidate filtering, fallback,
+  replace/toggle selection, listbox synchronization, and member activation.
+- `app-render.js` renders independent detail-active and recipient-selected
+  states; `styles.css` adds the visible `@` marker and stable focus/hover states.
+- The baked Web asset registry and smoke harness load the new recipient module.
+- 45 Web smoke tests pass, including exact multi-recipient submit payloads.
+- Full project CI passes: Golden Rules, formatting, Clippy, default tests, and
+  `team-mode-web` feature tests.
+- Live verification on bundle `f684563236c577b0` covered normal click,
+  Ctrl-click add/remove, bottom-list reverse sync, draft preservation, and a
+  clean no-send final state.

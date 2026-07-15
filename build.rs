@@ -67,11 +67,7 @@ fn git_rev(manifest_dir: &Path) -> String {
         .ok()
         .map(|o| !o.stdout.is_empty())
         .unwrap_or(false);
-    if dirty {
-        format!("{head}-dirty")
-    } else {
-        head
-    }
+    if dirty { format!("{head}-dirty") } else { head }
 }
 
 fn collect_files(web_dir: &Path) -> Vec<PathBuf> {

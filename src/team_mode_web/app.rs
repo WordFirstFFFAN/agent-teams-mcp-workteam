@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::routes;
 use super::sse::{self, SseConfig};
 use super::state::{StaticBundleMode, TeamModeWebState};
+use crate::team_mode::team_registry::TeamRegistry;
 
 /// Suffix appended to a project_root to get its `.agent-teams/` data dir.
 const AGENT_TEAMS_DIR_NAME: &str = ".agent-teams";
@@ -30,6 +31,7 @@ pub struct TeamModeWebApp {
     /// Also the fallback when the request omits the project query.
     default_base_dir: PathBuf,
     project_states: Arc<Mutex<HashMap<PathBuf, Arc<TeamModeWebState>>>>,
+    team_registry: Option<TeamRegistry>,
     config: TeamModeWebServerConfig,
 }
 
@@ -49,8 +51,14 @@ impl TeamModeWebApp {
             default_state,
             default_base_dir: base_dir,
             project_states: Arc::new(Mutex::new(HashMap::new())),
+            team_registry: None,
             config,
         }
+    }
+
+    pub fn with_team_registry(mut self, registry: TeamRegistry) -> Self {
+        self.team_registry = Some(registry);
+        self
     }
 
     /// Look up the per-project `TeamModeWebState`. When `project_root` is
@@ -64,10 +72,7 @@ impl TeamModeWebApp {
     /// `{teams: []}` even though its data was on disk. Per-request project
     /// resolution lets both CCs share one web port and still see their own
     /// data.
-    pub(crate) fn resolve_state(
-        &self,
-        project_root: Option<&Path>,
-    ) -> Arc<TeamModeWebState> {
+    pub(crate) fn resolve_state(&self, project_root: Option<&Path>) -> Arc<TeamModeWebState> {
         let Some(project_root) = project_root else {
             return Arc::clone(&self.default_state);
         };
@@ -76,6 +81,10 @@ impl TeamModeWebApp {
         // Avoids constructing a duplicate TeamModeWebState (and a duplicate
         // SHARED_MESSAGE_SERVICE-aware MessageService) for the common case.
         let target_base = project_root.join(AGENT_TEAMS_DIR_NAME);
+        self.resolve_base_dir(target_base)
+    }
+
+    fn resolve_base_dir(&self, target_base: PathBuf) -> Arc<TeamModeWebState> {
         if same_path(&target_base, &self.default_base_dir) {
             return Arc::clone(&self.default_state);
         }
@@ -97,10 +106,63 @@ impl TeamModeWebApp {
         state
     }
 
+    pub(crate) fn resolve_state_for_team(
+        &self,
+        team_id: &str,
+    ) -> Result<Arc<TeamModeWebState>, String> {
+        if self
+            .default_state
+            .team_service
+            .get(team_id)
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            return Ok(Arc::clone(&self.default_state));
+        }
+        let registry = self
+            .team_registry
+            .as_ref()
+            .ok_or_else(|| format!("teamId '{team_id}' is not registered"))?;
+        let entry = registry
+            .resolve(team_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("teamId '{team_id}' is not registered"))?;
+        if !entry.data_dir.is_dir() {
+            return Err(format!(
+                "teamId '{team_id}' has a stale data binding at '{}'",
+                entry.data_dir.display()
+            ));
+        }
+        let base_dir = entry
+            .data_dir
+            .parent()
+            .ok_or_else(|| format!("teamId '{team_id}' has an invalid data directory"))?
+            .to_path_buf();
+        Ok(self.resolve_base_dir(base_dir))
+    }
+
+    pub fn handle_request_for_team(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        team_id: &str,
+    ) -> routes::WebResponse {
+        match self.resolve_state_for_team(team_id) {
+            Ok(state) => routes::handle_request_with_body(&state, method, target, body),
+            Err(error) => routes::WebResponse::json(
+                super::error::StatusCode::NotFound,
+                &super::error::ErrorBody { error },
+            ),
+        }
+    }
+
     pub fn handle_request(&self, method: &str, target: &str) -> routes::WebResponse {
         let project_root = project_root_from_query(target);
-        let state = self.resolve_state(project_root.as_deref());
-        routes::handle_request(&state, method, target)
+        match self.resolve_request_state(project_root.as_deref()) {
+            Ok(state) => routes::handle_request(&state, method, target),
+            Err(error) => stale_binding_response(error),
+        }
     }
 
     pub fn handle_request_with_body(
@@ -110,8 +172,10 @@ impl TeamModeWebApp {
         body: &[u8],
     ) -> routes::WebResponse {
         let project_root = project_root_from_query(target);
-        let state = self.resolve_state(project_root.as_deref());
-        routes::handle_request_with_body(&state, method, target, body)
+        match self.resolve_request_state(project_root.as_deref()) {
+            Ok(state) => routes::handle_request_with_body(&state, method, target, body),
+            Err(error) => stale_binding_response(error),
+        }
     }
 
     pub fn handle_request_with_project(
@@ -121,11 +185,44 @@ impl TeamModeWebApp {
         body: &[u8],
         project_root_header: Option<&str>,
     ) -> routes::WebResponse {
-        let project_root = project_root_from_query(target)
-            .or_else(|| project_root_header.map(PathBuf::from));
-        let state = self.resolve_state(project_root.as_deref());
-        routes::handle_request_with_body(&state, method, target, body)
+        let project_root =
+            project_root_from_query(target).or_else(|| project_root_header.map(PathBuf::from));
+        match self.resolve_request_state(project_root.as_deref()) {
+            Ok(state) => routes::handle_request_with_body(&state, method, target, body),
+            Err(error) => stale_binding_response(error),
+        }
     }
+
+    fn resolve_request_state(
+        &self,
+        project_root: Option<&Path>,
+    ) -> Result<Arc<TeamModeWebState>, String> {
+        let Some(project_root) = project_root else {
+            return Ok(Arc::clone(&self.default_state));
+        };
+        let Some(registry) = self.team_registry.as_ref() else {
+            return Ok(self.resolve_state(Some(project_root)));
+        };
+        let entries = registry.list().map_err(|err| err.to_string())?;
+        if entries
+            .iter()
+            .any(|entry| same_path(&entry.project_root, project_root) && entry.data_dir.is_dir())
+        {
+            Ok(self.resolve_state(Some(project_root)))
+        } else {
+            Err(format!(
+                "legacy project binding '{}' is stale or has no registered teamId",
+                project_root.display()
+            ))
+        }
+    }
+}
+
+fn stale_binding_response(error: String) -> routes::WebResponse {
+    routes::WebResponse::json(
+        super::error::StatusCode::NotFound,
+        &super::error::ErrorBody { error },
+    )
 }
 
 /// Extract `?project=<urlencoded path>` from a request target like
@@ -496,7 +593,8 @@ mod multi_project_tests {
         // BUG-7 + the v3.1 chinese-path bug we fixed earlier on the HTTP MCP
         // service: per-project routing must not lose data when paths
         // contain CJK characters (Windows users routinely have those).
-        let target = "/api/teams?project=E%3A%5Caigc%E5%86%85%E5%AE%B9%E6%95%B4%E7%90%86%5Copencode";
+        let target =
+            "/api/teams?project=E%3A%5Caigc%E5%86%85%E5%AE%B9%E6%95%B4%E7%90%86%5Copencode";
         let parsed = project_root_from_query(target).unwrap();
         assert_eq!(parsed.to_string_lossy(), r"E:\aigc内容整理\opencode");
     }

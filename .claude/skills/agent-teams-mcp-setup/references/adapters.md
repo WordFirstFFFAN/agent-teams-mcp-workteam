@@ -2,6 +2,9 @@
 
 team-mode MCP 当前在本项目里使用两种 worker backend：**`codex`（默认）** 和 **`claude-code`**。
 
+Leader 与 Worker adapter 是两件事：Claude Code 和 Codex 都能担任 Leader，权限相同；
+Leader client 只决定 relay/hook/session adapter，不决定能否转发 Worker 消息。
+
 > **本仓库默认 `codex`**（GPT-5 + `danger-full-access` sandbox）。
 > `worker_add` 不显式传 adapter 时落 codex（`src/team_mode/mcp/tools.rs:624`）。
 > codex worker 已经接入了完整 MCP 工具集（Read/Edit/Bash/Grep/Web/Playwright 等），
@@ -13,13 +16,13 @@ team-mode MCP 当前在本项目里使用两种 worker backend：**`codex`（默
 > 3. 安全敏感场景需要升 `opus`
 > 4. 想做 backend 对比实验
 >
-> （`gemini-cli` adapter 在 daemon 代码里仍然存在，但**本项目当前不推荐使用**。）
+> （`gemini-cli` adapter 仍然存在，但不能保证精确 backend-session resume；服务重启后会 fail closed 为 `needs_attention`。）
 
 ## 能力矩阵
 
 | 能力 | `codex`（默认） | `claude-code` |
 |------|--------------|---------|
-| 持久会话（跨轮记忆） | ✅ 单进程持续运行 | ✅ 单进程持续运行 |
+| 持久会话（跨轮/服务重启） | ✅ 保存 thread ID 并 `thread/resume` | ✅ 保存 session ID 并 `--resume` |
 | `session_id` 捕获 | ✅（thread.id） | ✅ |
 | Web UI session transcript | ✅（rollout JSONL） | ✅ |
 | 完整工具集（Read/Edit/Bash/Grep/Web 等） | ✅ | ✅ |
@@ -32,11 +35,11 @@ team-mode MCP 当前在本项目里使用两种 worker backend：**`codex`（默
 | 沙盒 | `danger-full-access`（仍有边界） | 无 |
 | 项目上下文文件 | **`AGENTS.md`** | **`CLAUDE.md`** |
 | 成本档 | 中（GPT-5） | 高 |
-| 在 Windows 需要 | codex CLI on PATH | `CLAUDE_CODE_GIT_BASH_PATH`（自动探测） |
+| 在 Windows 需要 | codex CLI + 最新 `team_mode_service` relay 在 PATH | `CLAUDE_CODE_GIT_BASH_PATH`（自动探测） |
 | 自报模型 | GPT-5 | Claude Sonnet/Opus |
 | System prompt 机制 | 拼到首条 user message | `--system-prompt` flag |
 
-> ⚠️ **AGENTS.md vs CLAUDE.md**：codex worker 启动时读 `AGENTS.md`，claude-code worker / Claude Code lead 读 `CLAUDE.md`。**本 skill Step 3.5 同时生成两份内容相同的文件**，保持同步。任何更新两边一起改。
+> ⚠️ **AGENTS.md vs CLAUDE.md**：Codex Leader/worker 读 `AGENTS.md`，Claude Code Leader/worker 读 `CLAUDE.md`。**本 skill Step 3.5 同时生成两份内容相同的文件**，保持同步。任何更新两边一起改。
 
 ## 角色 × Adapter 推荐（默认全 codex）
 
@@ -121,7 +124,7 @@ worker 卡住或报莫名错误时：
 1. 看 `.agent-teams/<team>/messages.jsonl` —— worker 的完整对话历史
 2. 看 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` —— codex 的 rollout 日志，含工具调用细节
 3. 调 `mcp__team-mode__inbox_read(team)` 看 lead 这边收到了什么 [SYSTEM] 通知
-4. Web UI（http://127.0.0.1:8787）右栏的 session transcript 直接看 worker 内部步骤
+4. Web UI（默认 `http://127.0.0.1:8786/teams/<teamId>`）右栏的 session transcript 直接看 worker 内部步骤
 
 ---
 
@@ -129,10 +132,12 @@ worker 卡住或报莫名错误时：
 
 ### codex（默认）
 - worker 启动时配置 `approvalPolicy: "never"` + `sandbox_mode: "danger-full-access"`
+- 受管 Worker 默认注入 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`、`LANG/LC_ALL=C.UTF-8`；Windows shell 由 `utf8-exec` guard 保护。看到乱码先用显式 UTF-8 读取复核，不要直接重写源文件
 - `reasoning effort` 字段不强制，落到用户 `~/.codex/config.toml`
 - system_prompt 拼到首条 user message 前——意味着首条对话比正常稍长，是正常的
 - 模型选择：默认走 codex CLI 的当前默认（GPT-5），可通过 `model` 参数 override
 - session_id 在第一条 reply 时被捕获；Web UI session transcript 用 codex rollout JSONL（5 秒 TTL 缓存）
+- Service/Worker 重启时必须恢复同一 thread ID；恢复失败进入 `needs_attention`，不得创建 fresh-memory replacement
 - **项目上下文文件**：codex 启动时读 cwd 下的 `AGENTS.md`（不读 CLAUDE.md），所以本 skill Step 3.5 必须同时生成 AGENTS.md
 
 ### claude-code

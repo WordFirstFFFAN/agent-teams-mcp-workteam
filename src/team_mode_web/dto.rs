@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::runtime::ExecutionSessionState;
-use crate::team_mode::domain::{DeliveryStatus, MemberKind, MemberStatus, TeamStatus};
+use crate::team_mode::domain::{
+    DeliveryStatus, LeaderClient, MemberKind, MemberStatus, TeamStatus,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,13 @@ pub struct TeamSummaryView {
     pub status: TeamStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_member_id: Option<String>,
+    pub leader_client: LeaderClient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_session_id: Option<String>,
+    pub leader_binding_generation: u64,
+    pub runtime_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_cc_pid: Option<u32>,
     pub member_count: usize,
@@ -48,6 +57,13 @@ pub struct TeamDetailView {
     pub status: TeamStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_member_id: Option<String>,
+    pub leader_client: LeaderClient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_session_id: Option<String>,
+    pub leader_binding_generation: u64,
+    pub runtime_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_cc_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

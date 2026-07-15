@@ -29,7 +29,9 @@ use crate::backend::{AgentOutput, BackendType, SpawnConfig};
 use crate::runtime::AgentLoop;
 use crate::team_mode::domain::{ExecutionMode, ExecutionProfile, MemberKind, MemberStatus};
 use crate::team_mode::mcp::resources::inbox_uri;
-use crate::team_mode::runtime_workers::{STATE_DEAD, STATE_FAILED, STATE_RUNNING, STATE_STARTING};
+use crate::team_mode::runtime_workers::{
+    STATE_CRASHED, STATE_DEAD, STATE_FAILED, STATE_NEEDS_ATTENTION, STATE_RUNNING, STATE_STARTING,
+};
 use crate::team_mode::storage::MemberRecord;
 
 impl TeamModeToolset {
@@ -270,6 +272,16 @@ impl TeamModeToolset {
         config.model = execution.model.clone();
         config.cwd = execution.cwd.as_ref().map(PathBuf::from);
         config.env = execution.env.clone();
+        if matches!(mode, WorkerAddMode::Reuse) {
+            let session_id = execution.session_id.clone().ok_or_else(|| {
+                Error::Other(format!(
+                    "worker '{worker_name}' has no durable backend session ID; exact resume is unavailable and fresh-memory replacement is refused"
+                ))
+            })?;
+            config
+                .env
+                .insert("TEAM_MODE_RESUME_SESSION_ID".into(), session_id);
+        }
         // Identity binding — when this worker spawns a `team_mode_mcp` relay
         // (via .mcp.json auto-discovery for claude-code; via injected codex
         // config.toml for codex), the relay reads these env vars to know
@@ -349,14 +361,29 @@ impl TeamModeToolset {
         }) {
             Ok(handle) => handle,
             Err(err) => {
+                let state = if matches!(mode, WorkerAddMode::Reuse) {
+                    STATE_NEEDS_ATTENTION
+                } else {
+                    STATE_FAILED
+                };
                 let _ = self.runtime_workers.upsert_state(
                     &team_name,
                     &worker_name,
                     &key,
                     execution.adapter.clone(),
-                    STATE_FAILED,
+                    state,
                     Some(err.to_string()),
                 );
+                if matches!(mode, WorkerAddMode::Reuse) {
+                    let _ = self
+                        .member_store
+                        .update(&team_name, &worker_name, |member| {
+                            if let Some(execution) = member.execution.as_mut() {
+                                execution.session_state =
+                                    Some(ExecutionSessionState::NeedsAttention);
+                            }
+                        });
+                }
                 return Err(err);
             }
         };
@@ -403,14 +430,29 @@ impl TeamModeToolset {
             });
 
             if reported_state == "failed" {
-                // Clean up: remove the profile we just wrote, reset status
-                let _ = self.member_store.mark_removed(&team_name, &worker_name);
+                let state = if matches!(mode, WorkerAddMode::Reuse) {
+                    STATE_NEEDS_ATTENTION
+                } else {
+                    STATE_FAILED
+                };
+                if matches!(mode, WorkerAddMode::Reuse) {
+                    let _ = self
+                        .member_store
+                        .update(&team_name, &worker_name, |member| {
+                            if let Some(execution) = member.execution.as_mut() {
+                                execution.session_state =
+                                    Some(ExecutionSessionState::NeedsAttention);
+                            }
+                        });
+                } else {
+                    let _ = self.member_store.mark_removed(&team_name, &worker_name);
+                }
                 let _ = self.runtime_workers.upsert_state(
                     &team_name,
                     &worker_name,
                     &key,
                     execution.adapter.clone(),
-                    STATE_FAILED,
+                    state,
                     Some("agent process exited during startup".into()),
                 );
                 return Err(Error::Other(format!(
@@ -491,9 +533,7 @@ impl TeamModeToolset {
                 map.insert(
                     "note".into(),
                     Value::String(
-                        "Previous worker process was dead — its stale session was \
-                         dropped and a fresh process spawned. The worker has a new \
-                         conversation context (no memory of prior turns)."
+                        "Previous worker process was gone. The replacement process resumed the saved backend session ID and retained the prior conversation context."
                             .into(),
                     ),
                 );
@@ -613,8 +653,11 @@ impl TeamModeToolset {
                     .state_for(&team_name, &record.profile.name)
                     .ok()
                     .flatten();
-                let session_state = if sidecar_state.as_deref() == Some(STATE_DEAD) {
-                    STATE_DEAD.to_string()
+                let session_state = if matches!(
+                    sidecar_state.as_deref(),
+                    Some(STATE_DEAD) | Some(STATE_CRASHED)
+                ) {
+                    STATE_CRASHED.to_string()
                 } else if stored_state == "running" {
                     let key = spawn_key(&self.base_dir, &team_name, &record.profile.name);
                     let orch = Arc::clone(&orch);
@@ -624,7 +667,7 @@ impl TeamModeToolset {
                     if alive {
                         STATE_RUNNING.to_string()
                     } else {
-                        STATE_DEAD.to_string()
+                        STATE_CRASHED.to_string()
                     }
                 } else {
                     sidecar_state.unwrap_or(stored_state)
@@ -637,11 +680,11 @@ impl TeamModeToolset {
                 })
             })
             .collect();
-        let dead_names: Vec<String> = workers
+        let crashed_names: Vec<String> = workers
             .iter()
             .filter_map(|w| {
                 let state = w.get("sessionState")?.as_str()?;
-                if state == "dead" {
+                if state == STATE_CRASHED || state == STATE_DEAD {
                     w.get("name")?.as_str().map(String::from)
                 } else {
                     None
@@ -649,17 +692,13 @@ impl TeamModeToolset {
             })
             .collect();
         let mut payload = json!({ "workers": workers });
-        if !dead_names.is_empty() {
+        if !crashed_names.is_empty() {
             if let Value::Object(map) = &mut payload {
                 map.insert(
                     "hint".into(),
                     Value::String(format!(
-                        "Dead workers found: [{}]. Revive each with \
-                         `worker_add name=<x> on_existing=reuse`. The worker \
-                         will lose its prior conversation context but its \
-                         saved profile (adapter / model / system_prompt) \
-                         is reused automatically.",
-                        dead_names.join(", ")
+                        "Crashed workers found: [{}]. Inspect the persisted failure, then explicitly resume each with `worker_add name=<x> on_existing=reuse`; the saved backend session ID must be reused rather than silently creating fresh memory.",
+                        crashed_names.join(", ")
                     )),
                 );
             }

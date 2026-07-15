@@ -122,19 +122,16 @@ fn append_content_blocks(
     timestamp: Option<DateTime<Utc>>,
 ) {
     match content {
-        Value::String(text) => {
-            if !text.trim().is_empty() {
-                items.push(conversation_item(
-                    index,
-                    0,
-                    role,
-                    "text",
-                    None,
-                    Some(trim_conversation_text(text)),
-                    timestamp,
-                ));
-            }
-        }
+        Value::String(text) if !text.trim().is_empty() => items.push(conversation_item(
+            index,
+            0,
+            role,
+            "text",
+            None,
+            Some(trim_conversation_text(text)),
+            timestamp,
+        )),
+        Value::String(_) => {}
         Value::Array(blocks) => {
             for (block_index, block) in blocks.iter().enumerate() {
                 if let Some(text) = block.as_str() {

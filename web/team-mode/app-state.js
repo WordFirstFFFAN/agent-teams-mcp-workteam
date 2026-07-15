@@ -132,6 +132,11 @@ const STRINGS = {
     composerPlaceholder: "输入消息，回车发送，Shift+回车换行",
     composerEmpty: "请输入要发送的消息。",
     composerNoTeam: "请先选择团队再发送。",
+    composerNoRecipient: "请至少选择一位收件人。",
+    composerRecipientCardHint: "选择 @{name} 并查看详情；Ctrl/Cmd + 点击可追加或移除收件人",
+    composerMemberUnavailableHint: "查看 {name} 详情；该成员当前不可作为收件人",
+    composerRecipientSelected: "当前消息收件人",
+    composerRecipientUnavailable: "该成员当前不可作为收件人。",
     composerSentTo: "已发送给",
     composerSendFailed: "发送失败：",
     error: "错误",
@@ -296,6 +301,11 @@ const STRINGS = {
     composerPlaceholder: "Type a message — Enter to send, Shift+Enter for newline",
     composerEmpty: "Type something before sending.",
     composerNoTeam: "Pick a team first.",
+    composerNoRecipient: "Select at least one recipient.",
+    composerRecipientCardHint: "Select @{name} and view details; Ctrl/Cmd + click adds or removes recipients",
+    composerMemberUnavailableHint: "View {name} details; this member cannot receive messages right now",
+    composerRecipientSelected: "Current message recipient",
+    composerRecipientUnavailable: "This member cannot receive messages right now.",
     composerSentTo: "Sent to",
     composerSendFailed: "Send failed: ",
     loading: "loading",
@@ -478,8 +488,8 @@ function resolvedRightPaneWidth(workspace = $("workspace")) {
     return FALLBACK_RIGHT_PANE_WIDTH;
   }
 
-  const splitterWidth = 12;
-  const remaining = workspaceWidth - resolvedPaneWidth("left") - splitterWidth;
+  const splitterWidths = 12;
+  const remaining = workspaceWidth - resolvedPaneWidth("left") - splitterWidths;
   return clamp(
     Math.round(remaining / 2),
     COLUMN_LIMITS.right.min,
@@ -529,6 +539,9 @@ const VALUE_LABELS = {
     starting: "启动中",
     failed: "失败",
     dead: "已离线",
+    crashed: "异常退出",
+    dormant: "休眠",
+    needs_attention: "需要处理",
     stopped: "已停止",
     paused: "已暂停",
     not_spawned: "未启动",
@@ -578,6 +591,9 @@ const VALUE_LABELS = {
     starting: "Starting",
     failed: "Failed",
     dead: "Offline",
+    crashed: "Crashed",
+    dormant: "Dormant",
+    needs_attention: "Needs attention",
     stopped: "Stopped",
     paused: "Paused",
     not_spawned: "Not spawned",
